@@ -9,7 +9,7 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.path = self.dir + "/rc.xml"
-        shutil.copy(common.ROOT + "/data/rc.xml", self.path)
+        shutil.copy(common.ROOT + "/tests/settings/rc.xml", self.path)
         self.original = open(self.path).read()
         self.c = lc.Config(self.path)
 
