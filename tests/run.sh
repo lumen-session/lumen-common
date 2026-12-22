@@ -13,4 +13,5 @@ t python3 -B tests/settings/system_test.py
 t env PYTHONPATH=$PREFIX/share/lumen-wm python3 -B -m unittest discover -s tests/files -p store_test.py
 t env PYTHONPATH=$PREFIX/share/lumen-wm python3 -B tests/edit/textio_test.py
 t /usr/bin/python3 -B tests/setup/distro_test.py "$PREFIX"
+t tests/keep/run.sh "$PREFIX"
 exit $fail
