@@ -1,7 +1,7 @@
 """Lumen's own settings, the ones that XFCE's xfconf kept: how GTK programs look (xsettings), the keyboard, the
 pointers and the power. One file, ~/.config/lumen/settings.json, that lumen-settings writes and lumen-settingsd and
 lumen-power read. No GTK here."""
-import json, os, xml.etree.ElementTree as ET
+import json, os, shutil, xml.etree.ElementTree as ET
 
 CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 PATH = os.path.join(CONF, "lumen", "settings.json")
@@ -11,17 +11,37 @@ OLD = {"xsettings": ("xsettings", ""), "keyboards": ("keyboards", ""), "keyboard
 XFCONF = os.path.join(CONF, "xfce4", "xfconf", "xfce-perchannel-xml")
 
 
-def _load():
+def _read():
+    """The file's settings; None if it is there but does not hold any."""
     try:
         with open(PATH) as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load():
+    try:
+        return _read() or {}
+    except OSError:
+        return {}
+
+
+def _keep_broken():
+    """A file that cannot be understood, edited by hand perhaps, is not written over without a copy."""
+    n = 1
+    while os.path.exists("%s.broken-%d" % (PATH, n)):
+        n += 1
+    shutil.copy2(PATH, "%s.broken-%d" % (PATH, n))
 
 
 def _save(data):
     os.makedirs(os.path.dirname(PATH), exist_ok=True)
+    if _read() is None:
+        _keep_broken()
     tmp = PATH + ".new"
     with open(tmp, "w") as f:
         json.dump(data, f, indent=1, sort_keys=True)

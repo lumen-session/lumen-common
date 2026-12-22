@@ -51,6 +51,17 @@ class Store(unittest.TestCase):
         with open(self.store.PATH) as f:
             self.assertEqual(json.load(f)["xsettings"]["/Gtk/FontName"], "A 9")
 
+    def test_a_broken_file_is_kept_aside_before_it_is_written_over(self):
+        os.makedirs(os.path.dirname(self.store.PATH))
+        for n, broken in enumerate(('{"power": {"/blank-on-ac": 7},}', '["not", "settings"]'), 1):
+            with open(self.store.PATH, "w") as f:
+                f.write(broken)
+            self.store.set("xsettings", "/Gtk/FontName", "string", "A %d" % n)
+            with open("%s.broken-%d" % (self.store.PATH, n)) as f:
+                self.assertEqual(f.read(), broken)
+        self.store.set("xsettings", "/Gtk/FontName", "string", "B")      # a good one needs no copy
+        self.assertFalse(os.path.exists(self.store.PATH + ".broken-3"))
+
 
 if __name__ == "__main__":
     unittest.main()
