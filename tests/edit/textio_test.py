@@ -52,6 +52,45 @@ class TextIO(unittest.TestCase):
         self.assertEqual(open(p).read(), "echo\n")
         self.assertEqual(os.listdir(self.d.name).count("run.sh.lumen-edit.new"), 0)
 
+    def test_no_other_file_is_taken_for_the_temporary_one(self):
+        p = self.path(b"old\n")
+        other = self.path(b"mine\n", "f.txt.lumen-edit.new")
+        tio.write_text(p, "new\n")
+        self.assertEqual(open(other, "rb").read(), b"mine\n")
+        self.assertEqual(open(p, "rb").read(), b"new\n")
+        os.remove(other)
+        target = self.path(b"keep\n", "target")
+        os.symlink(target, other)
+        tio.write_text(p, "newer\n")
+        self.assertEqual(open(target, "rb").read(), b"keep\n")
+        self.assertFalse(os.path.islink(p))
+
+    def test_a_private_file_is_never_readable_by_others_while_saved(self):
+        p = self.path(b"secret\n")
+        os.chmod(p, 0o600)
+        seen, real_fsync = [], os.fsync
+
+        def fsync(fd):
+            seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            real_fsync(fd)
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        os.fsync = fsync
+        self.addCleanup(setattr, os, "fsync", real_fsync)
+        tio.write_text(p, "secret 2\n")
+        self.assertEqual(seen, [0o600])
+
+    def test_a_save_that_fails_leaves_nothing_behind(self):
+        p = self.path(b"old\n")
+        real = os.replace
+
+        def fail(*_):
+            raise OSError("no")
+        os.replace = fail
+        self.addCleanup(setattr, os, "replace", real)
+        self.assertRaises(OSError, tio.write_text, p, "new\n")
+        self.assertEqual(os.listdir(self.d.name), ["f.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()
