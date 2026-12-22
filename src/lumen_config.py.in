@@ -4,6 +4,8 @@ import os, shutil
 from xml.dom import minidom
 from xml.parsers.expat import ExpatError
 
+from lumen_textio import sync_dir
+
 MAX_XML = 4 * 1024 * 1024
 
 
@@ -111,7 +113,10 @@ class Config:
         real = os.path.realpath(self.path)
         with open(real + ".new", "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(real + ".new", real)
+        sync_dir(real)
         self.saved = text
         if self.on_change:
             self.on_change()

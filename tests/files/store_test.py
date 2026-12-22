@@ -1,4 +1,6 @@
 import importlib, json, os, subprocess, sys, tempfile, unittest
+import stat
+from unittest import mock
 
 
 class Store(unittest.TestCase):
@@ -61,6 +63,20 @@ class Store(unittest.TestCase):
                 self.assertEqual(f.read(), broken)
         self.store.set("xsettings", "/Gtk/FontName", "string", "B")      # a good one needs no copy
         self.assertFalse(os.path.exists(self.store.PATH + ".broken-3"))
+
+    def test_a_save_reaches_the_disk_before_and_after_its_rename(self):
+        calls, fsync, replace = [], os.fsync, os.replace
+
+        def sync(fd):
+            calls.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            fsync(fd)
+
+        def rename(*args):
+            calls.append("rename")
+            replace(*args)
+        with mock.patch("os.fsync", sync), mock.patch("os.replace", rename):
+            self.store.set("power", "/a", "int", 1)
+        self.assertEqual(calls, ["file", "rename", "directory"])
 
     def test_the_mode_of_the_file_is_kept(self):
         self.store.set("power", "/a", "int", 1)

@@ -1,4 +1,6 @@
 import os, stat, tempfile, unittest
+import stat
+from unittest import mock
 
 import lumen_textio as tio
 
@@ -41,6 +43,21 @@ class TextIO(unittest.TestCase):
         self.assertEqual(tio.write_text(p, "日本\n", "latin-1"), "utf-8")
         self.assertEqual(open(p, "rb").read(), "日本\n".encode())
 
+    def test_a_save_reaches_the_disk_before_and_after_its_rename(self):
+        p = self.path(b"x\n")
+        calls, fsync, replace = [], os.fsync, os.replace
+
+        def sync(fd):
+            calls.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            fsync(fd)
+
+        def rename(*args):
+            calls.append("rename")
+            replace(*args)
+        with mock.patch("os.fsync", sync), mock.patch("os.replace", rename):
+            tio.write_text(p, "y\n")
+        self.assertEqual(calls, ["file", "rename", "directory"])
+
     def test_the_mode_and_a_link_are_kept(self):
         p = self.path(b"#!/bin/sh\n", "run.sh")
         os.chmod(p, 0o755)
@@ -71,7 +88,8 @@ class TextIO(unittest.TestCase):
         seen, real_fsync = [], os.fsync
 
         def fsync(fd):
-            seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            if stat.S_ISREG(os.fstat(fd).st_mode):     # not the directory's, synced after
+                seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
             real_fsync(fd)
         old = os.umask(0o022)
         self.addCleanup(os.umask, old)

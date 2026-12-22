@@ -22,6 +22,18 @@ def read_text(path):
     return text, encoding, newline, bom
 
 
+def sync_dir(path):
+    """Put on the disk the directory path is in, so that a rename there survives a power cut."""
+    try:
+        fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass            # not every file system can; the file itself is saved
+
+
 def write_text(path, text, encoding="utf-8", newline="\n", bom=False):
     """Save text so that the file is never half written, with the mode it had."""
     if newline != "\n":
@@ -46,4 +58,5 @@ def write_text(path, text, encoding="utf-8", newline="\n", bom=False):
     except BaseException:
         os.unlink(tmp)
         raise
+    sync_dir(real)
     return encoding

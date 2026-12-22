@@ -3,6 +3,8 @@ pointers and the power. One file, ~/.config/lumen/settings.json, that lumen-sett
 lumen-power read. No GTK here."""
 import contextlib, fcntl, json, os, shutil, tempfile, xml.etree.ElementTree as ET
 
+from lumen_textio import sync_dir
+
 CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 PATH = os.path.join(CONF, "lumen", "settings.json")
 # what was set in XFCE is taken over the first time a channel is read: channel -> (xfconf channel, prefix to drop)
@@ -62,10 +64,13 @@ def _save(data):
         with os.fdopen(fd, "w") as f:
             os.fchmod(f.fileno(), mode)
             json.dump(data, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, PATH)
     except BaseException:
         os.unlink(tmp)
         raise
+    sync_dir(PATH)
 
 
 def _typed(kind, text):
