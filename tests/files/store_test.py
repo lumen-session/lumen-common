@@ -1,4 +1,4 @@
-import importlib, json, os, tempfile, unittest
+import importlib, json, os, subprocess, sys, tempfile, unittest
 
 
 class Store(unittest.TestCase):
@@ -61,6 +61,27 @@ class Store(unittest.TestCase):
                 self.assertEqual(f.read(), broken)
         self.store.set("xsettings", "/Gtk/FontName", "string", "B")      # a good one needs no copy
         self.assertFalse(os.path.exists(self.store.PATH + ".broken-3"))
+
+    def test_the_mode_of_the_file_is_kept(self):
+        self.store.set("power", "/a", "int", 1)
+        os.chmod(self.store.PATH, 0o640)
+        self.store.set("power", "/b", "int", 2)
+        self.assertEqual(os.stat(self.store.PATH).st_mode & 0o7777, 0o640)
+
+    def test_programs_that_write_at_once_lose_nothing(self):
+        self.xfconf("xfce4-power-manager", '<property name="xfce4-power-manager" type="empty">'
+                    '<property name="blank-on-ac" type="int" value="5"/></property>')
+        code = ("import sys, lumen_store as s\n"
+                "s.values(('xsettings', 'keyboards', 'pointers', 'power')[int(sys.argv[1]) % 4])\n"
+                "for i in range(40): s.set('power', '/w%s-%d' % (sys.argv[1], i), 'int', i)\n")
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(self.store.__file__))
+        writers = [subprocess.Popen([sys.executable, "-B", "-c", code, str(n)], env=env,
+                                    stderr=subprocess.PIPE, text=True) for n in range(8)]
+        errors = [w.communicate(timeout=120)[1] for w in writers]
+        self.assertEqual([e[-300:] for e in errors if e], [])
+        values = self.store.values("power")
+        self.assertEqual(len([k for k in values if k.startswith("/w")]), 320)
+        self.assertEqual(values["/blank-on-ac"], 5)
 
 
 if __name__ == "__main__":
