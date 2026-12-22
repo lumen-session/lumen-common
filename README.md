@@ -1,6 +1,7 @@
 # lumen-common
 
-Python modules the Lumen programs share: theme, settings store, system, config, distro, text I/O.
+Python modules the Lumen programs share: theme, settings store, system, config, distro, text I/O. Also
+`lumen-keep`, which starts a session daemon again if it crashes (`lumen-keep lumen-power &` in autostart).
 
 Part of [Lumen](https://github.com/lumen-session/lumen-session). Split out of `madkoding/lumen-wm`, with its history.
 

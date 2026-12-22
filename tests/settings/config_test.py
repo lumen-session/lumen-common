@@ -1,4 +1,6 @@
 import os, shutil, sys, tempfile, unittest
+import stat
+from unittest import mock
 import xml.etree.ElementTree as ET
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common
@@ -23,6 +25,20 @@ class Case(unittest.TestCase):
         self.assertEqual(self.c.get("focus/followMouse"), "no")
         self.c.set("focus/followMouse", True)
         self.assertEqual(self.again().get("focus/followMouse"), "yes")
+
+    def test_a_save_reaches_the_disk_before_and_after_its_rename(self):
+        calls, fsync, replace = [], os.fsync, os.replace
+
+        def sync(fd):
+            calls.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            fsync(fd)
+
+        def rename(*args):
+            calls.append("rename")
+            replace(*args)
+        with mock.patch("os.fsync", sync), mock.patch("os.replace", rename):
+            self.c.set("focus/followMouse", True)
+        self.assertEqual(calls, ["file", "rename", "directory"])
 
     def test_makes_the_missing_nodes(self):
         self.assertEqual(self.c.get("snap/nothing/here", "x"), "x")

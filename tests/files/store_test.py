@@ -1,4 +1,6 @@
-import importlib, json, os, tempfile, unittest
+import importlib, json, os, subprocess, sys, tempfile, unittest
+import stat
+from unittest import mock
 
 
 class Store(unittest.TestCase):
@@ -50,6 +52,52 @@ class Store(unittest.TestCase):
         self.store.set("xsettings", "/Gtk/FontName", "string", "A 9")
         with open(self.store.PATH) as f:
             self.assertEqual(json.load(f)["xsettings"]["/Gtk/FontName"], "A 9")
+
+    def test_a_broken_file_is_kept_aside_before_it_is_written_over(self):
+        os.makedirs(os.path.dirname(self.store.PATH))
+        for n, broken in enumerate(('{"power": {"/blank-on-ac": 7},}', '["not", "settings"]'), 1):
+            with open(self.store.PATH, "w") as f:
+                f.write(broken)
+            self.store.set("xsettings", "/Gtk/FontName", "string", "A %d" % n)
+            with open("%s.broken-%d" % (self.store.PATH, n)) as f:
+                self.assertEqual(f.read(), broken)
+        self.store.set("xsettings", "/Gtk/FontName", "string", "B")      # a good one needs no copy
+        self.assertFalse(os.path.exists(self.store.PATH + ".broken-3"))
+
+    def test_a_save_reaches_the_disk_before_and_after_its_rename(self):
+        calls, fsync, replace = [], os.fsync, os.replace
+
+        def sync(fd):
+            calls.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            fsync(fd)
+
+        def rename(*args):
+            calls.append("rename")
+            replace(*args)
+        with mock.patch("os.fsync", sync), mock.patch("os.replace", rename):
+            self.store.set("power", "/a", "int", 1)
+        self.assertEqual(calls, ["file", "rename", "directory"])
+
+    def test_the_mode_of_the_file_is_kept(self):
+        self.store.set("power", "/a", "int", 1)
+        os.chmod(self.store.PATH, 0o640)
+        self.store.set("power", "/b", "int", 2)
+        self.assertEqual(os.stat(self.store.PATH).st_mode & 0o7777, 0o640)
+
+    def test_programs_that_write_at_once_lose_nothing(self):
+        self.xfconf("xfce4-power-manager", '<property name="xfce4-power-manager" type="empty">'
+                    '<property name="blank-on-ac" type="int" value="5"/></property>')
+        code = ("import sys, lumen_store as s\n"
+                "s.values(('xsettings', 'keyboards', 'pointers', 'power')[int(sys.argv[1]) % 4])\n"
+                "for i in range(40): s.set('power', '/w%s-%d' % (sys.argv[1], i), 'int', i)\n")
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(self.store.__file__))
+        writers = [subprocess.Popen([sys.executable, "-B", "-c", code, str(n)], env=env,
+                                    stderr=subprocess.PIPE, text=True) for n in range(8)]
+        errors = [w.communicate(timeout=120)[1] for w in writers]
+        self.assertEqual([e[-300:] for e in errors if e], [])
+        values = self.store.values("power")
+        self.assertEqual(len([k for k in values if k.startswith("/w")]), 320)
+        self.assertEqual(values["/blank-on-ac"], 5)
 
 
 if __name__ == "__main__":

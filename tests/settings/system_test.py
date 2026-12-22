@@ -1,4 +1,5 @@
-import os, shutil, sys, tempfile, unittest
+import os, shutil, stat, sys, tempfile, unittest
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common
 
@@ -253,5 +254,24 @@ class Case(unittest.TestCase):
 
     def test_a_missing_tool_is_not_an_error(self):
         self.assertIsNone(ls.run(["no-such-tool-here"]))
+
+
+class Durable(unittest.TestCase):
+    def test_a_save_reaches_the_disk_before_and_after_its_rename(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        calls, fsync, replace = [], os.fsync, os.replace
+
+        def sync(fd):
+            calls.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            fsync(fd)
+
+        def rename(*args):
+            calls.append("rename")
+            replace(*args)
+        with mock.patch("os.fsync", sync), mock.patch("os.replace", rename):
+            ls._write(d.name + "/monitors.sh", "x\n")
+        self.assertEqual(calls, ["file", "rename", "directory"])
+
 
 unittest.main()

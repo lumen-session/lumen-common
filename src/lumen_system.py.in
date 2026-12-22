@@ -2,6 +2,8 @@
 compositor, themes and startup programs. No window here."""
 import filecmp, os, re, shlex, shutil, subprocess
 
+from lumen_textio import sync_dir
+
 ROTATIONS = ("normal", "left", "inverted", "right")
 
 
@@ -33,9 +35,12 @@ def _write(path, text):
     mode = os.stat(real).st_mode & 0o777 if os.path.exists(real) else None
     with open(real + ".new", "w") as f:
         f.write(text)
-    if mode is not None:
-        os.chmod(real + ".new", mode)
+        if mode is not None:
+            os.fchmod(f.fileno(), mode)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(real + ".new", real)
+    sync_dir(real)
 
 
 # ---- screens

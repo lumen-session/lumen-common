@@ -1,7 +1,9 @@
 """Lumen's own settings, the ones that XFCE's xfconf kept: how GTK programs look (xsettings), the keyboard, the
 pointers and the power. One file, ~/.config/lumen/settings.json, that lumen-settings writes and lumen-settingsd and
 lumen-power read. No GTK here."""
-import json, os, xml.etree.ElementTree as ET
+import contextlib, fcntl, json, os, shutil, tempfile, xml.etree.ElementTree as ET
+
+from lumen_textio import sync_dir
 
 CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 PATH = os.path.join(CONF, "lumen", "settings.json")
@@ -11,21 +13,64 @@ OLD = {"xsettings": ("xsettings", ""), "keyboards": ("keyboards", ""), "keyboard
 XFCONF = os.path.join(CONF, "xfce4", "xfconf", "xfce-perchannel-xml")
 
 
-def _load():
+def _read():
+    """The file's settings; None if it is there but does not hold any."""
     try:
         with open(PATH) as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load():
+    try:
+        return _read() or {}
+    except OSError:
         return {}
 
 
-def _save(data):
+@contextlib.contextmanager
+def _locked():
+    """One writer at a time, of all the programs: hold it from reading the file to writing it."""
     os.makedirs(os.path.dirname(PATH), exist_ok=True)
-    tmp = PATH + ".new"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, PATH)
+    with open(PATH + ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _keep_broken():
+    """A file that cannot be understood, edited by hand perhaps, is not written over without a copy."""
+    n = 1
+    while os.path.exists("%s.broken-%d" % (PATH, n)):
+        n += 1
+    shutil.copy2(PATH, "%s.broken-%d" % (PATH, n))
+
+
+def _save(data):
+    """Write data over the file; only while _locked()."""
+    if _read() is None:
+        _keep_broken()
+    try:
+        mode = os.stat(PATH).st_mode & 0o7777
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(prefix="settings.", suffix=".new", dir=os.path.dirname(PATH))
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), mode)
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PATH)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    sync_dir(PATH)
 
 
 def _typed(kind, text):
@@ -60,20 +105,30 @@ def _from_xfconf(channel):
     return out
 
 
+def _import(data, channel):
+    """Put into data what XFCE had for channel, if that was not done yet; True if there was anything."""
+    if channel not in OLD or channel in data.get("_imported", []):
+        return False
+    old = _from_xfconf(channel)
+    if not old:
+        return False
+    for prop, value in old.items():
+        data.setdefault(channel, {}).setdefault(prop, value)
+    data.setdefault("_imported", []).append(channel)
+    return True
+
+
 def values(channel):
     """Every setting of channel, typed: {"/Net/ThemeName": "Yaru-dark", "/Gtk/CursorThemeSize": 20, ...}."""
     data = _load()
-    if "_imported" not in data or channel not in data["_imported"]:
-        data.setdefault(channel, {})
-        old = _from_xfconf(channel) if channel in OLD else {}
-        for prop, value in old.items():
-            data[channel].setdefault(prop, value)
-        data.setdefault("_imported", []).append(channel)
-        if old:
-            try:
-                _save(data)
-            except OSError:
-                pass
+    if _import(data, channel):
+        try:
+            with _locked():
+                data = _load()      # as it is now that nobody else writes
+                if _import(data, channel):
+                    _save(data)
+        except OSError:
+            _import(data, channel)
     return dict(data.get(channel, {}))
 
 
@@ -90,7 +145,8 @@ def set(channel, prop, kind, value):
     typed = _typed(kind, ("true" if value else "false") if isinstance(value, bool) else str(value))
     if typed is None:
         return
-    values(channel)         # so that what XFCE had is taken over first
-    data = _load()
-    data.setdefault(channel, {})[prop] = typed
-    _save(data)
+    with _locked():
+        data = _load()
+        _import(data, channel)      # what XFCE had is taken over first
+        data.setdefault(channel, {})[prop] = typed
+        _save(data)

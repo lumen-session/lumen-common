@@ -1,6 +1,6 @@
 """Reading and saving text files for lumen-edit, keeping what the file had: its encoding, its line ends and its mode.
 No GTK."""
-import os
+import os, tempfile
 
 BOM = b"\xef\xbb\xbf"
 
@@ -22,6 +22,18 @@ def read_text(path):
     return text, encoding, newline, bom
 
 
+def sync_dir(path):
+    """Put on the disk the directory path is in, so that a rename there survives a power cut."""
+    try:
+        fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass            # not every file system can; the file itself is saved
+
+
 def write_text(path, text, encoding="utf-8", newline="\n", bom=False):
     """Save text so that the file is never half written, with the mode it had."""
     if newline != "\n":
@@ -33,12 +45,18 @@ def write_text(path, text, encoding="utf-8", newline="\n", bom=False):
     if bom and encoding == "utf-8":
         data = BOM + data
     real = os.path.realpath(path)
-    tmp = real + ".lumen-edit.new"
     mode = os.stat(real).st_mode & 0o7777 if os.path.exists(real) else 0o644
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, mode)
-    os.replace(tmp, real)
+    # a new file of a name nobody has, private until it has the mode of the one it replaces
+    fd, tmp = tempfile.mkstemp(prefix=".lumen-", suffix=".new", dir=os.path.dirname(real))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            os.fchmod(f.fileno(), mode)        # after writing, which would drop setuid and setgid
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, real)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    sync_dir(real)
     return encoding

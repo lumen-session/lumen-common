@@ -1,0 +1,49 @@
+#!/bin/sh
+# lumen-keep PROGRAM [ARGUMENT...]: runs a daemon of the session and starts it again if it crashes, as in
+# ~/.config/lumen/autostart:  lumen-keep lumen-power &
+#
+# It waits 1, 2, 4... seconds before each new try and gives up after 5 that fail in a row; a run of a minute starts
+# the count over. It does not start again a program that ends with 0, with 2 (wrong use), with 69 (another program
+# already does its work), with SIGHUP, SIGINT or SIGTERM (someone ended it), or that is not there; nor any once the
+# X display is gone, for then the session is over. Ending lumen-keep ends the program.
+[ $# -gt 0 ] || { echo "usage: lumen-keep PROGRAM [ARGUMENT...]" >&2; exit 2; }
+tries=${LUMEN_KEEP_TRIES:-5} first=${LUMEN_KEEP_DELAY:-1} healthy=${LUMEN_KEEP_HEALTHY:-60}
+child=
+
+stop() {
+    [ -z "$child" ] || kill "$child" 2>/dev/null
+    wait
+    exit 0
+}
+trap stop HUP INT TERM
+
+session_over() {
+    [ -n "${DISPLAY:-}" ] && command -v xset >/dev/null && ! xset q >/dev/null 2>&1
+}
+
+failed=0 delay=$first
+while :; do
+    started=$(date +%s)
+    "$@" &
+    child=$!
+    wait "$child"
+    status=$?
+    child=
+    case $status in
+        0|2|69|126|127|129|130|143) exit $status ;;
+    esac
+    session_over && exit 0
+    [ $(($(date +%s) - started)) -lt "$healthy" ] || { failed=0 delay=$first; }
+    failed=$((failed + 1))
+    if [ $failed -gt "$tries" ]; then
+        echo "lumen-keep: $1 failed $failed times in a row (last with $status), giving up" >&2
+        exit $status
+    fi
+    echo "lumen-keep: $1 failed with $status, starting it again in $delay s" >&2
+    sleep "$delay" &
+    child=$!
+    wait "$child"
+    child=
+    delay=$((delay * 2))
+    session_over && exit 0
+done
