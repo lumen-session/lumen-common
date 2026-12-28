@@ -255,6 +255,9 @@ ANIMATIONS = re.compile(r"(  # ---- Animations.*?\n)(.*)(\n\);)", re.S)
 OFF = "/* lumen-off\n"
 
 
+GLASS_RULE = '{ match = "_LUMEN_GLASS && !_GTK_FRAME_EXTENTS@"; blur-background = true; }'
+
+
 class Picom:
     def __init__(self, path):
         self.path = path
@@ -277,6 +280,26 @@ class Picom:
             i = at.start() if at else len(text)
             text = text[:i] + line + "\n" + text[i:]
         _write(self.path, text)
+
+    def add_glass_rule(self):
+        """Blur behind the windows that a translucent theme marks, except those with shadows of their own. After the
+        rules that take blur away, as the last one that matches has its way."""
+        text = _read(self.path)
+        start = re.search(r"^rules\s*=\s*\(", text, re.M)
+        if GLASS_RULE in text or not start:
+            return
+        at = re.search(r"^[ \t]*# ---- Animations", text[start.end():], re.M)
+        if at:
+            i = start.end() + at.start()
+            _write(self.path, text[:i] + "  %s,\n\n" % GLASS_RULE + text[i:])
+            return
+        end = re.search(r"^\);", text[start.end():], re.M)
+        if not end:
+            return
+        i = start.end() + end.start()
+        before = text[:i].rstrip()
+        comma = "" if before.endswith((",", "(", "*/")) else ","
+        _write(self.path, "%s%s\n  %s\n%s" % (before, comma, GLASS_RULE, text[i:]))
 
     def animations(self):
         m = ANIMATIONS.search(_read(self.path))
@@ -328,6 +351,20 @@ def window_themes(dirs):
                 colours[key] = m[-1]
         themes[name] = colours
     return themes
+
+
+def themerc_opacity(dirs, name):
+    """The window.opacity of a translucent theme, or None."""
+    path = themerc(dirs, name)
+    m = re.search(r"^window\.opacity:\s*(\d+)", _read(path), re.M) if path else None
+    return int(m.group(1)) if m else None
+
+
+def set_themerc_opacity(dirs, name, percent):
+    """In a theme that has one and can be written."""
+    path = themerc(dirs, name)
+    if path and os.access(path, os.W_OK):
+        _write(path, re.sub(r"^window\.opacity:.*$", "window.opacity: %d" % percent, _read(path), flags=re.M))
 
 
 def border_width(dirs, name):

@@ -42,6 +42,9 @@ rules = (
 );
 """
 
+RULE = '{ match = "_LUMEN_GLASS && !_GTK_FRAME_EXTENTS@"; blur-background = true; }'
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -50,6 +53,7 @@ class Case(unittest.TestCase):
         shutil.rmtree(self.dir)
 
     def file(self, name, text):
+        os.makedirs(os.path.dirname(os.path.join(self.dir, name)), exist_ok=True)
         path = self.dir + "/" + name
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
@@ -65,6 +69,37 @@ class Case(unittest.TestCase):
         for o, (x, y, mode, turn) in zip(outs, ((0, 102, "1600x900", "left"), (900, 0, "3440x1440", "normal"))):
             o.on, o.x, o.y, o.mode, o.rotation = True, x, y, mode, turn
         return outs
+
+    def test_glass_rule(self):
+        path = self.file("picom.conf", PICOM)
+        ls.Picom(path).add_glass_rule()
+        ls.Picom(path).add_glass_rule()
+        text = self.read(path)
+        self.assertEqual(text.count(RULE), 1)
+        self.assertLess(text.index(RULE), text.index("# ---- Animations"))
+        ls.Picom(path).set_animations(False)
+        self.assertNotIn("lumen-off", self.read(path).split(RULE)[0])
+
+    def test_glass_rule_at_the_end_of_a_list(self):
+        path = self.file("short.conf", 'rules = (\n  { match = "a"; blur-background = false; }\n);\nx = 1;\n')
+        ls.Picom(path).add_glass_rule()
+        self.assertEqual(self.read(path), 'rules = (\n  { match = "a"; blur-background = false; },\n  %s\n);\nx = 1;\n' % RULE)
+
+    def test_glass_rule_needs_a_list(self):
+        path = self.file("plain.conf", "corner-radius = 10;\n")
+        ls.Picom(path).add_glass_rule()
+        self.assertEqual(self.read(path), "corner-radius = 10;\n")
+        ls.Picom(path + ".none").add_glass_rule()
+        self.assertFalse(os.path.exists(path + ".none"))
+
+    def test_themerc_opacity(self):
+        self.file("t/Lumen-G/openbox-3/themerc", "a: 1\nwindow.opacity: 85\nb: 2\n")
+        dirs = [self.dir + "/t"]
+        self.assertEqual(ls.themerc_opacity(dirs, "Lumen-G"), 85)
+        ls.set_themerc_opacity(dirs, "Lumen-G", 60)
+        self.assertEqual(ls.themerc_opacity(dirs, "Lumen-G"), 60)
+        self.assertEqual(self.read(dirs[0] + "/Lumen-G/openbox-3/themerc"), "a: 1\nwindow.opacity: 60\nb: 2\n")
+        self.assertIsNone(ls.themerc_opacity(dirs, "Missing"))
 
     def test_a_dropped_screen_sticks_to_a_side(self):
         outs = self.three()
