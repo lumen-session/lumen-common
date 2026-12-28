@@ -402,7 +402,7 @@ def _not_a_desktop(windows):
     import ctypes
     import gi
     gi.require_version("GdkX11", "3.0")
-    from gi.repository import GdkX11      # noqa: gives get_xid()
+    from gi.repository import GdkX11      # noqa: F401  gives get_xid()
     x = ctypes.CDLL("libX11.so.6")
     x.XOpenDisplay.restype = ctypes.c_void_p
     x.XInternAtom.restype = ctypes.c_ulong
