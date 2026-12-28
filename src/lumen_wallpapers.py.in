@@ -1,0 +1,176 @@
+"""The collection of wallpapers, one of them across all the screens, and going from one to the next every so often.
+lumen-settings, lumen-wallpaper and lumen-settingsd share it. No window here."""
+import hashlib, os, random
+
+import lumen_session
+import lumen_store as store
+import lumen_system as sysm
+import lumen_transition
+
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+KEPT = DATA + "/lumen-wm/wallpapers"    # the pictures chosen so far
+SESSION = lumen_session.current()
+SPAN = SESSION.SPAN                     # one picture across the screens: its parts
+SPANNED = SPAN + "/source"             # and which picture it is
+# of the store's channel "look"
+EVERY = "/wallpaper-every"              # s from one to the next; 0: it stays
+ORDER = "/wallpaper-order"              # "random" or "name"
+LEAST, MOST = 5, 999 * 3600             # s
+
+
+def every():
+    """s from one wallpaper to the next, or 0."""
+    try:
+        seconds = int(store.get("look", EVERY, 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return min(MOST, max(LEAST, seconds)) if seconds > 0 else 0
+
+
+def span_source(pictures):
+    """The picture spread across the screens, while it still is. pictures: monitor -> (picture, fit), as shown."""
+    source = sysm._read(SPANNED).strip()
+    ours = all(p.startswith(SPAN + os.sep) for p, fit in pictures.values())
+    return source if source and ours and os.path.isfile(source) else None
+
+
+def cut(source, outputs):
+    """(what each screen shows of the picture, as show() takes it; an error's text or None)."""
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf, GLib
+    (width, height), boxes = sysm.span_boxes(outputs)
+    parts = {}
+    try:
+        _form, w, h = GdkPixbuf.Pixbuf.get_file_info(source)
+        if not (_form and w and h and width and height):
+            return {}, os.path.basename(source)
+        lying = _lying(source)
+        if lying:       # a photo that says to be turned
+            w, h = h, w
+        scale = max(width / w, height / h)
+        size = max(width, round(w * scale)), max(height, round(h * scale))
+        big = GdkPixbuf.Pixbuf.new_from_file_at_scale(source, *(size[::-1] if lying else size), False)
+        big = big.apply_embedded_orientation() or big
+        left, top = (big.get_width() - width) // 2, (big.get_height() - height) // 2
+        # a new name for each cut, so that nothing shows an old one
+        stamp = hashlib.sha1(repr((source, os.path.getmtime(source), sorted(boxes.items()))).encode()).hexdigest()[:10]
+        os.makedirs(SPAN, exist_ok=True)
+        for name, (x, y, w, h) in boxes.items():
+            path = os.path.join(SPAN, "%s-%s.png" % (name, stamp))
+            if not os.path.exists(path):        # quick to write rather than small
+                big.new_subpixbuf(left + x, top + y, w, h).savev(path + ".new", "png", ["compression"], ["1"])
+                os.replace(path + ".new", path)
+            parts[name] = (path, lumen_session.FILL)
+        with open(SPANNED, "w") as f:
+            f.write(source + "\n")
+    except (GLib.Error, OSError) as e:
+        return {}, str(e)
+    return parts, None
+
+
+def _lying(path):
+    """Whether what the camera wrote in the photo exchanges its width and height."""
+    from gi.repository import GdkPixbuf, GLib
+    loader = GdkPixbuf.PixbufLoader()
+    try:
+        with open(path, "rb") as f:
+            while loader.get_pixbuf() is None and (data := f.read(1 << 16)):
+                loader.write(data)
+    except GLib.Error:
+        pass
+    pix = loader.get_pixbuf()
+    try:
+        loader.close()
+    except GLib.Error:      # it was not read to the end
+        pass
+    return pix is not None and pix.get_option("orientation") in ("5", "6", "7", "8")
+
+
+def readable(path):
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf, GLib
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file_at_size(path, 64, 64) is not None
+    except GLib.Error:
+        return False
+
+
+def tidy(parts):
+    """Forgets the cuts that nothing shows. A monitor that is unplugged keeps its part, and so does the other session."""
+    kept = {p for p, fit in parts.values()}.union(SESSION.recorded(), lumen_session.other().recorded())
+    for old in os.listdir(SPAN):
+        path = os.path.join(SPAN, old)
+        if old.endswith((".png", ".png.new")) and path not in kept:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+
+
+@lumen_transition.one_at_a_time
+def spread(source, outputs, there=None):
+    """Shows one picture over all the screens, each its part. there: the monitors as they are now, if outputs is not
+    yet that. An error's text, or None."""
+    parts, error = cut(source, outputs)
+    return error or SESSION.show(there or outputs, parts) or tidy(parts)
+
+
+@lumen_transition.one_at_a_time
+def put(outputs, pictures):
+    """Shows on each screen its own: monitor -> (picture, fit). An error's text, or None."""
+    if os.path.exists(SPANNED):
+        os.remove(SPANNED)
+    return SESSION.show(outputs, pictures)
+
+
+def after(current, pictures, order, taken=()):
+    """Which comes after current; None if there is no other."""
+    others = [p for p in pictures if p != current]
+    others = [p for p in others if p not in taken] or others
+    if not others:
+        return None
+    if order == "random":
+        return random.choice(others)
+    place = pictures.index(current) if current in pictures else -1
+    return next((p for p in pictures[place + 1:] + pictures[:place + 1] if p in others), None)
+
+
+def following(current, pictures, order, taken=()):
+    """after(), leaving out those that cannot be read, as a download cut short."""
+    left = list(pictures)
+    while True:
+        found = after(current, left, order, taken)
+        if found is None or readable(found):
+            return found
+        left.remove(found)
+
+
+@lumen_transition.one_at_a_time
+def turn():
+    """Shows the next one of the collection, in the way they are shown now: across the screens, the same on all of them or
+    one on each. An error's text, or None."""
+    pictures, order = sysm.collection(KEPT), str(store.get("look", ORDER, "random"))
+    outputs = SESSION.outputs()
+    on = [o for o in outputs if o.on]
+    if not on:
+        return "no monitors"
+    now = SESSION.pictures(outputs)
+    source = span_source({o.name: now[o.name] for o in on if o.name in now}) if len(on) > 1 and now else None
+    if source:
+        found = following(source, pictures, order)
+        return spread(found, outputs) if found else None
+    shown = {os.path.realpath(p) for p, fit in now.values()}
+    chosen = {}
+    for o in on:
+        path, fit = now.get(o.name, (None, lumen_session.FILL))
+        if len(shown) <= 1 and chosen:
+            found = next(iter(chosen.values()))[0]
+        else:
+            # what is shown may be the original of the one kept, elsewhere
+            here = next((p for p in pictures if path and (p == path or os.path.basename(p) == os.path.basename(path))), path)
+            found = following(here, pictures, order, [p for p, f in chosen.values()])
+        if found:
+            chosen[o.name] = (found, fit)
+    return SESSION.show(outputs, chosen) if chosen else None

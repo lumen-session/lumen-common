@@ -1,0 +1,47 @@
+"""Which session this is, X11 or Wayland, and the module that knows how things are done in it: lumen_session_x11 or
+lumen_session_wayland. Both have the same names:
+
+    TOOLS                       the programs it needs: {"monitors": ..., "wallpaper": ..., "pointer": ... or None}
+    CAN                         what Settings can change there, of "pointer", "keyboard", "desktops", "main monitor"
+    SPAN                        where the parts of one picture across the screens are kept
+    outputs()                   the monitors, as lumen_system.Output
+    apply(outputs)              sets them so; False if they were not accepted
+    keep(outputs)               remembers them for the next login
+    pictures(outputs)           monitor name -> (picture, how it is shown), of the monitors there are
+    recorded()                  every picture it remembers; reads files only, so it works from the other session
+    show(outputs, pictures)     shows and remembers {name: (picture, fit)}; an error's text, or None
+    restore()                   shows again what is remembered, at login; an error's text, or None
+    under_pointer(outputs)      the name of the monitor the pointer is on, or None
+    keyboard_layout()           the layout in use, and set_keyboard_layout(value)
+    desktops()                  (how many, the current one, desktop -> the windows on it as x, y, w, h); None for what
+                                is not known. And set_desktops(n), go_to_desktop(i), reread_desktop_names()
+
+Each writes files of its own, so that nothing done in one session changes the other. No GTK here."""
+import importlib, os
+
+# how a picture is shown, by the numbers nitrogen gives them
+FILL, STRETCH, FIT, CENTRED, TILED = 5, 4, 3, 2, 1
+
+
+def kind(env=os.environ):
+    """"x11" or "wayland". LUMEN_BACKEND, that chooses for lumen-wm too, comes first."""
+    if env.get("LUMEN_BACKEND") in ("x11", "wayland"):
+        return env["LUMEN_BACKEND"]
+    return "wayland" if env.get("WAYLAND_DISPLAY") or env.get("XDG_SESSION_TYPE") == "wayland" else "x11"
+
+
+KIND = kind()
+
+
+def module(which):
+    return importlib.import_module("lumen_session_" + which)
+
+
+def current():
+    """The module of this session."""
+    return module(KIND)
+
+
+def other():
+    """The other session's: only for recorded()."""
+    return module("x11" if KIND == "wayland" else "wayland")

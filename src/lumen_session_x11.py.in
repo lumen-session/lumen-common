@@ -1,0 +1,225 @@
+"""An X11 session: xrandr, nitrogen, setxkbmap and the root window's properties. See lumen_session."""
+import errno, os, re, shlex, subprocess
+
+import lumen_transition
+from lumen_system import ROTATIONS, Output, _read, _write, have, run
+
+CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+TOOLS = {"monitors": "xrandr", "wallpaper": "nitrogen", "pointer": "xdotool"}
+CAN = {"pointer", "keyboard", "desktops", "main monitor"}
+SPAN = DATA + "/lumen-wm/span"
+RECORD = CONF + "/nitrogen/bg-saved.cfg"
+SCRIPT, AUTOSTART = CONF + "/lumen/monitors.sh", CONF + "/lumen/autostart"
+# how nitrogen is asked for each way of showing a picture
+FITS = {5: "--set-zoom-fill", 4: "--set-scaled", 3: "--set-zoom", 2: "--set-centered", 1: "--set-tiled"}
+
+
+# ---- monitors
+
+def parse_xrandr(text):
+    outputs, out = [], None
+    for line in text.splitlines():
+        head = re.match(r"(\S+) (dis)?connected( primary)?(?: \d+x\d+\+(\d+)\+(\d+))?( \w+)?", line)
+        if head:
+            out = None
+            if head.group(2):
+                continue
+            out = Output(head.group(1))
+            outputs.append(out)
+            out.primary = bool(head.group(3))
+            if head.group(4) is not None:
+                out.on = True
+                out.x, out.y = int(head.group(4)), int(head.group(5))
+                word = (head.group(6) or "").strip()
+                out.rotation = word if word in ROTATIONS else "normal"
+            continue
+        mode = re.match(r"\s+(\d+x\d+\w*)\s+(.*)", line)
+        if out is None or not mode:
+            continue
+        name = mode.group(1)
+        rates = re.findall(r"(\d+\.\d+)([*+ ]*)", mode.group(2))
+        out.modes[name] = [r for r, _ in rates]
+        for rate, marks in rates:
+            if "*" in marks:
+                out.mode, out.rate = name, rate
+            elif "+" in marks and not out.on and not out.mode:
+                out.mode, out.rate = name, rate
+    for out in outputs:
+        if not out.mode and out.modes:
+            out.mode = next(iter(out.modes))
+            out.rate = out.modes[out.mode][0]
+    return outputs
+
+
+def xrandr_command(outputs):
+    cmd = ["xrandr"]
+    for o in outputs:
+        cmd += ["--output", o.name]
+        if not o.on:
+            cmd.append("--off")
+            continue
+        cmd += ["--mode", o.mode, "--rate", o.rate, "--rotate", o.rotation, "--pos", "%dx%d" % (o.x, o.y)]
+        if o.primary:
+            cmd.append("--primary")
+        cmd += ["--transform", "none"]     # a scaling left from before would skew the new mode
+    if not any(o.on and o.primary for o in outputs):
+        cmd.append("--noprimary")
+    return cmd
+
+
+def keep_layout(cmd, script, autostart):
+    """Writes the layout as a script that the session runs after whatever else
+    sets the screens up; with a monitor missing it does nothing."""
+    on = [cmd[i + 1] for i, word in enumerate(cmd)
+          if word == "--output" and cmd[i + 2:i + 3] != ["--off"]]
+    guards = "".join('echo "$s" | grep -q "^%s connected" || exit 0\n' % name for name in on)
+    _write(script, "#!/bin/sh\n# Written by Lumen Settings (Displays).\ns=$(xrandr)\n%s%s\n"
+           % (guards, " ".join(shlex.quote(c) for c in cmd)))
+    # at the end and a moment later: the settings daemon applies its own layout on start
+    line = "(sleep 3; sh %s) &" % shlex.quote(script)
+    lines = _read(autostart).splitlines()
+    if line not in lines:
+        _write(autostart, "\n".join(lines + [line]) + "\n")
+
+
+def outputs():
+    return parse_xrandr(run(["xrandr", "--query"]) or "")
+
+
+def apply(outputs):
+    return run(xrandr_command(outputs)) is not None
+
+
+def keep(outputs):
+    # where the programs are in a list for each session, this one's
+    own = AUTOSTART + ".x11"
+    keep_layout(xrandr_command(outputs), SCRIPT, own if os.path.exists(own) else AUTOSTART)
+
+
+# ---- the wallpaper
+
+def parse_heads(text):
+    """`xdpyinfo -ext XINERAMA`: where each numbered screen stands."""
+    found = re.findall(r"head #(\d+): \d+x\d+ @ (-?\d+),(-?\d+)", text)
+    return [(int(x), int(y)) for n, x, y in sorted(found, key=lambda h: int(h[0]))]
+
+
+def head_numbers(outputs, heads):
+    """name -> the number nitrogen knows each monitor by. It is Xinerama's, which
+    need not be the order `xrandr --listmonitors` gives: match them by place."""
+    return {o.name: heads.index((o.x, o.y)) for o in outputs if o.on and (o.x, o.y) in heads}
+
+
+def parse_monitors(text):
+    """`xrandr --listmonitors`: name -> the number wallpaper tools give it."""
+    return {name: int(n) for n, name in re.findall(r"^\s*(\d+): \S+ \S+\s+(\S+)$", text, re.M)}
+
+
+def parse_wallpapers(text):
+    """nitrogen's record: monitor number -> (picture, mode)."""
+    found = {}
+    # [:0.0] is what it wrote with one monitor when it took the transition's window for a desktop; [xin_0] is better
+    sections = re.findall(r"\[(?:xin_(\d+)|:[\d.]+)\]\n((?:(?!\[).*\n?)*)", text)
+    for number, body in sorted(sections, key=lambda s: bool(s[0])):
+        values = dict(re.findall(r"^(\w+)=(.*)$", body, re.M))
+        if values.get("file"):
+            found[int(number or 0)] = (values["file"], int(values.get("mode", "5") or 5))
+    return found
+
+
+def numbered(outputs):
+    """name -> the monitor's number for nitrogen."""
+    heads = parse_heads(run(["xdpyinfo", "-ext", "XINERAMA"]) or "")
+    return head_numbers(outputs, heads) or parse_monitors(run(["xrandr", "--listmonitors"]) or "")
+
+
+def pictures(outputs):
+    saved = parse_wallpapers(_read(RECORD))
+    return {name: saved[n] for name, n in numbered(outputs).items() if n in saved}
+
+
+def recorded():
+    found = [path for path, fit in parse_wallpapers(_read(RECORD)).values()]
+    # of one across the screens the parts are recorded, not which picture it is
+    whole = _read(SPAN + "/source").strip()
+    return found + [whole] if whole and any(p.startswith(SPAN + os.sep) for p in found) else found
+
+
+def _nitrogen(*args):
+    try:
+        r = subprocess.run(["nitrogen", *args], capture_output=True, text=True)
+    except OSError as e:
+        return str(e)
+    return (r.stderr.strip().splitlines() or ["error"])[-1] if r.returncode else None
+
+
+@lumen_transition.one_at_a_time
+def show(outputs, pictures):
+    for path, fit in pictures.values():
+        if not os.path.isfile(path):
+            return "%s: %s" % (path, os.strerror(errno.ENOENT))
+    numbers = numbered(outputs)
+    saved = parse_wallpapers(_read(RECORD))
+    before = {name: saved[n] for name, n in numbers.items() if n in saved}
+    with lumen_transition.over("x11", outputs, {name: p for name, p in pictures.items() if name in numbers}, before,
+                               "000000"):
+        for name, (path, fit) in pictures.items():
+            if name in numbers:
+                error = _nitrogen(FITS.get(fit, FITS[5]), "--save", "--head=%d" % numbers[name], path)
+                if error:
+                    return error
+    return None
+
+
+def restore():
+    return _nitrogen("--restore")
+
+
+def under_pointer(outputs):
+    place = dict(re.findall(r"^([XY])=(-?\d+)$", run(["xdotool", "getmouselocation", "--shell"]) or "", re.M))
+    if len(place) < 2:
+        return None
+    x, y = int(place["X"]), int(place["Y"])
+    for o in outputs:
+        if o.on and o.x <= x < o.x + o.size()[0] and o.y <= y < o.y + o.size()[1]:
+            return o.name
+    return None
+
+
+# ---- the keyboard and the desktops
+
+def keyboard_layout():
+    query = dict(line.split(":", 1) for line in (run(["setxkbmap", "-query"]) or "").splitlines() if ":" in line)
+    return query.get("layout", "").strip()
+
+
+def set_keyboard_layout(value):
+    run(["setxkbmap", "-layout", value])
+
+
+def _root_number(name):
+    word = ((run(["xprop", "-root", name]) or "").split() or [""])[-1]
+    return int(word) if word.isdigit() else None
+
+
+def desktops():
+    windows = {}
+    for line in (run(["wmctrl", "-lG"]) or "").splitlines():
+        part = line.split(None, 7)
+        if len(part) >= 6 and part[1].isdigit():
+            windows.setdefault(int(part[1]), []).append(tuple(int(v) for v in part[2:6]))
+    return _root_number("_NET_NUMBER_OF_DESKTOPS"), _root_number("_NET_CURRENT_DESKTOP"), windows
+
+
+def set_desktops(count):
+    run(["wmctrl", "-n", str(count)] if have("wmctrl") else ["xdotool", "set_num_desktops", str(count)])
+
+
+def go_to_desktop(index):
+    run(["xdotool", "set_desktop", str(index)] if have("xdotool") else ["wmctrl", "-s", str(index)])
+
+
+def reread_desktop_names():
+    """The window manager takes the configured names when the property goes away."""
+    run(["xprop", "-root", "-remove", "_NET_DESKTOP_NAMES"])

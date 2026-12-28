@@ -1,0 +1,501 @@
+"""The change from one wallpaper to another, animated. The new picture is drawn over the one there is, under every
+window, until it covers it; then the program that shows wallpapers changes it below, unseen, and this goes away. So it
+needs nothing of that program, and if anything fails here the wallpaper just changes at once.
+
+over() is for lumen_session_x11 and lumen_session_wayland. What draws is this same file run as a program: it is told
+what on its input, says "covered" when the new picture is all there, and ends when its input does."""
+import concurrent.futures, contextlib, fcntl, functools, json, math, mmap, os, select, struct, subprocess, sys, threading, time
+
+if __name__ == "__main__":      # run with -I, its own folder is not looked in
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import lumen_store
+
+EFFECTS = ("water", "fade", "sweep", "circle")
+KEY = "/wallpaper-animation"        # of the channel "look"; "none" for no animation
+SECONDS = {"water": 1.7}             # the others:
+BRIEF = 0.8
+UNSEEN = 0.4                        # s without being asked for a frame: something covers that screen
+PATIENCE = 4                        # s more than that, for reading the pictures; if it takes longer, no animation
+MARGIN = 1                          # s that the one who waits gives besides
+WORKERS = concurrent.futures.ThreadPoolExecutor(max(2, min(8, (os.cpu_count() or 2) - 2)))      # cairo frees Python's lock
+STRIP = 240                         # rows that a worker draws at a time
+BAND = 0.18                         # the soft edge of the sweep, as part of the whole width
+
+
+def chosen():
+    """The effect set, or None."""
+    word = lumen_store.get("look", KEY, EFFECTS[0])
+    return word if word in EFFECTS else None
+
+
+def seconds(effect):
+    return SECONDS.get(effect, BRIEF)
+
+
+# ---- who asks for it
+
+_ours = threading.local()       # .held: this thread has the lock already
+
+
+def one_at_a_time(change):
+    """For what changes the wallpaper: another program that does waits, or one would forget what the other did. What
+    is decorated can call others that are."""
+    @functools.wraps(change)
+    def alone(*args):
+        if getattr(_ours, "held", False):
+            return change(*args)
+        path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache"), "lumen-wallpaper.lock")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            lock = open(path, "a")
+        except OSError:
+            return change(*args)
+        with lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ours.held = True
+            try:
+                return change(*args)
+            finally:
+                _ours.held = False
+    return alone
+
+
+@contextlib.contextmanager
+def over(kind, outputs, pictures, before, bare):
+    """Around changing the wallpaper: covered with the new pictures first. pictures and before are monitor -> (picture,
+    fit); bare is the colour where a picture does not reach, "rrggbb"."""
+    screens = []
+    for o in outputs:
+        if o.on and o.name in pictures and pictures[o.name] != before.get(o.name):
+            width, height = o.size()
+            path, fit = pictures[o.name]
+            screens.append({"name": o.name, "x": o.x, "y": o.y, "w": width, "h": height, "picture": path, "fit": fit,
+                            "old": before.get(o.name)})
+    effect = chosen()
+    process = _covered(kind, effect, screens, bare) if effect and screens else None
+    try:
+        yield
+    finally:
+        if process:
+            _end(process)
+
+
+def _covered(kind, effect, screens, bare):
+    """The process that has them covered, or None if it could not."""
+    env = dict(os.environ, GDK_SCALE="1", GDK_DPI_SCALE="1")
+    if kind == "x11":
+        env["GDK_BACKEND"] = "x11"
+    try:
+        process = subprocess.Popen([sys.executable or "/usr/bin/python3", "-I", "-B", os.path.abspath(__file__)], env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+    except OSError:
+        return None
+    try:
+        process.stdin.write(json.dumps({"kind": kind, "effect": effect, "screens": screens, "bare": bare,
+                                        "until": time.monotonic() + PATIENCE}).encode()
+                            + b"\n")
+        process.stdin.flush()
+        if select.select([process.stdout], [], [], seconds(effect) + PATIENCE + MARGIN)[0] and process.stdout.readline() == b"covered\n":
+            return process
+    except OSError:
+        pass
+    _end(process)
+    return None
+
+
+def _end(process):
+    try:
+        process.stdin.close()
+    except OSError:
+        pass
+    try:
+        process.wait(1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    process.stdout.close()
+
+
+# ---- the drawing
+
+def eased(t):
+    t = min(1.0, max(0.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def bounds(screens):
+    """All of them as one, so that the movement goes on from one to the next."""
+    x, y = min(s["x"] for s in screens), min(s["y"] for s in screens)
+    return x, y, max(s["x"] + s["w"] for s in screens) - x, max(s["y"] + s["h"] for s in screens) - y
+
+
+def read(screens, turned, old=False):
+    """The pictures, each read once and all at a time: path -> pixbuf. With old, those there were too."""
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf, GLib
+
+    def one(path):
+        pix = GdkPixbuf.Pixbuf.new_from_file(path)
+        return pix.apply_embedded_orientation() or pix if turned else pix
+
+    def was(path):
+        try:
+            return one(path)
+        except GLib.Error:      # it is not there any more
+            return None
+
+    paths = list({s["picture"] for s in screens})
+    before = list({s["old"][0] for s in screens if s.get("old")} - set(paths)) if old else []
+    new, gone = WORKERS.map(one, paths), WORKERS.map(was, before)
+    return dict(zip(paths, new)) | dict(zip(before, gone))
+
+
+def previous(screen, pictures, width, height, bare):
+    """What the screen shows until now, if it is known."""
+    path, fit = screen.get("old") or (None, 0)
+    return covering(pictures[path], fit, width, height, bare) if pictures.get(path) else None
+
+
+def water(told):
+    """Who draws the water, or None; where there is no graphics card for it the circle is the nearest to it."""
+    if told["effect"] != "water":
+        return None
+    try:
+        import lumen_water
+        return lumen_water.Water()
+    except (OSError, AttributeError, ImportError):
+        told["effect"] = "circle"
+        return None
+
+
+def covering(pix, fit, width, height, bare):
+    """What the screen shows in the end, as the program that shows wallpapers would draw it."""
+    import cairo
+    import gi
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk
+    pw, ph = pix.get_width(), pix.get_height()
+    surface = cairo.ImageSurface(cairo.FORMAT_RGB24, width, height)
+    cr = cairo.Context(surface)
+    cr.set_source_rgb(*[int(bare[i:i + 2], 16) / 255 for i in (0, 2, 4)])
+    cr.paint()
+    sx, sy = width / pw, height / ph
+    if fit in (5, 3):           # fill and fit, by the numbers of lumen_session
+        sx = sy = max(sx, sy) if fit == 5 else min(sx, sy)
+    elif fit != 4:              # centred and tiled: as it is
+        sx = sy = 1
+    if fit != 1:
+        cr.translate((width - pw * sx) / 2, (height - ph * sy) / 2)
+    cr.scale(sx, sy)
+    Gdk.cairo_set_source_pixbuf(cr, pix, 0, 0)
+    if fit == 1:
+        cr.get_source().set_extend(cairo.EXTEND_REPEAT)
+    cr.paint()
+    surface.flush()
+    return surface
+
+
+def paint(cr, effect, done, new, screen, whole, scale=1):
+    """The new picture, as far as it has come (done, 0 to 1), over nothing: what is not painted lets the old be seen.
+    screen: x, y, w, h among the others; whole: bounds() of them all."""
+    import cairo
+    cr.set_operator(cairo.OPERATOR_CLEAR)
+    cr.paint()
+    cr.set_operator(cairo.OPERATOR_OVER)
+    if done <= 0:
+        return
+    cr.set_source_surface(new, 0, 0)
+    if done >= 1:
+        cr.paint()
+    elif effect == "fade":
+        cr.paint_with_alpha(done)
+    elif effect == "circle":
+        x, y, w, h = whole
+        cr.arc((x + w / 2 - screen["x"]) * scale, (y + h / 2 - screen["y"]) * scale,
+               done * math.hypot(w, h) / 2 * scale + 1, 0, 2 * math.pi)
+        cr.fill()
+    else:                       # the sweep: full up to a soft edge that goes from left to right
+        x, _y, w, _h = whole
+        band = max(1, w * BAND)
+        edge = (x - screen["x"] + done * (w + band)) * scale
+        band *= scale
+        cr.rectangle(0, 0, math.floor(edge - band), screen["h"] * scale)
+        cr.fill()
+        cr.rectangle(math.floor(edge - band), 0, math.ceil(band) + 1, screen["h"] * scale)
+        cr.clip()
+        soft = cairo.LinearGradient(edge - band, 0, edge, 0)
+        soft.add_color_stop_rgba(0, 0, 0, 0, 1)
+        soft.add_color_stop_rgba(1, 0, 0, 0, 0)
+        cr.mask(soft)
+        cr.reset_clip()
+
+
+def strips(data, form, width, height):
+    """A picture's memory as pictures of a few rows each, that can be drawn on at the same time."""
+    import cairo
+    stride, data = width * 4, memoryview(data)
+    return [cairo.ImageSurface.create_for_data(data[top * stride:min(height, top + STRIP) * stride], form, width,
+                                               min(STRIP, height - top), stride) for top in range(0, height, STRIP)]
+
+
+# ---- on Wayland: a surface of the background layer on each monitor
+
+class _Surface:
+    def __init__(self, screen):
+        self.screen, self.scale, self.buffers, self.new = screen, 1, [], None
+        self.finished = self.shown = False
+
+
+def wayland(told):
+    import cairo
+    import lumen_wl
+    client = lumen_wl._Client(lumen_wl.socket_path(), seconds(told["effect"]) + PATIENCE)
+    registry, synced = client.new(), None
+    client.send(1, 1, registry)
+    synced = client.new()
+    client.send(1, 0, synced)
+    seen = []
+    for target, event, body in client.events():
+        if target == registry and event == 0:
+            name = struct.unpack_from("=I", body)[0]
+            interface, at = lumen_wl._take_string(body, 4)
+            seen.append((interface, name, struct.unpack_from("=I", body, at)[0]))
+        elif target == synced:
+            break
+
+    def bind(interface, name, version):
+        ident = client.new()
+        client.send(registry, 0, name, interface, version, ident)
+        return ident
+
+    one = {i: bind(i, n, min(v, 4 if i == "wl_compositor" else 1)) for i, n, v in seen
+           if i in ("wl_compositor", "wl_shm", "zwlr_layer_shell_v1")}
+    outputs = {bind(i, n, 4): {"scale": 1} for i, n, v in seen if i == "wl_output" and v >= 4}
+    synced = client.new()
+    client.send(1, 0, synced)
+    for target, event, body in client.events():
+        if target in outputs and event == 3:
+            outputs[target]["scale"] = struct.unpack("=i", body)[0]
+        elif target in outputs and event == 4:
+            outputs[target]["name"] = lumen_wl._take_string(body, 0)[0]
+        elif target == synced:
+            break
+
+    lasts, card = seconds(told["effect"]), water(told)
+    pictures = read(told["screens"], True, card is not None)
+    whole, screens = bounds(told["screens"]), {s["name"]: s for s in told["screens"]}
+    nowhere = client.new()
+    client.send(one["wl_compositor"], 1, nowhere)       # an empty region: clicks go on to what is below
+    layers, frames, releases, surfaces = {}, {}, {}, []
+    for output, about in outputs.items():
+        if about.get("name") not in screens:
+            continue
+        s = _Surface(screens[about["name"]])
+        s.scale = about["scale"]
+        s.id, layer = client.new(), client.new()
+        layers[layer] = s
+        surfaces.append(s)
+        client.send(one["wl_compositor"], 0, s.id)
+        client.send(one["zwlr_layer_shell_v1"], 0, layer, s.id, output, 0, "lumen-transition")
+        client.send(layer, 1, lumen_wl.EVERY_SIDE)
+        client.send(layer, 2, -1)
+        client.send(s.id, 5, nowhere)
+        client.send(s.id, 8, s.scale)
+        client.send(s.id, 6)
+    if not surfaces:
+        return False
+
+    def ready(s, width, height):
+        """Its picture, and three buffers to draw on in turns."""
+        w, h = width * s.scale, height * s.scale
+        s.w, s.h = w, h
+        s.new = covering(pictures[s.screen["picture"]], s.screen["fit"], w, h, told["bare"])
+        s.rows = strips(s.new.get_data(), cairo.FORMAT_RGB24, w, h)
+        if card:
+            s.wet = card.screen(s.new, previous(s.screen, pictures, w, h, told["bare"]))
+        size = w * h * 4
+        fd = os.memfd_create("lumen-transition", os.MFD_CLOEXEC)
+        try:
+            os.ftruncate(fd, size * 3)
+            memory = mmap.mmap(fd, size * 3)
+            pool = client.new()
+            client.send(one["wl_shm"], 0, pool, size * 3, fd=fd)
+        finally:
+            os.close(fd)
+        for n in range(3):
+            buffer = client.new()
+            client.send(pool, 0, buffer, n * size, w, h, w * 4, 0)
+            part = memoryview(memory)[n * size:(n + 1) * size]
+            s.buffers.append([buffer, strips(part, cairo.FORMAT_ARGB32, w, h), True, part])
+            releases[buffer] = s.buffers[-1]
+
+    def draw(s, done):
+        free = next((b for b in s.buffers if b[2]), None)
+        if free is None:
+            return False
+
+        def some(n):
+            screen = dict(s.screen, y=s.screen["y"] + n * STRIP / s.scale)
+            paint(cairo.Context(free[1][n]), told["effect"], done, s.rows[n], screen, whole, s.scale)
+            free[1][n].flush()
+
+        if card:
+            card.draw(s.wet, free[3], done, (s.screen["x"], s.screen["y"]), whole, s.scale)
+        else:
+            list(WORKERS.map(some, range(len(s.rows))))
+        free[2] = False
+        frame = client.new()
+        frames[frame] = s
+        client.send(s.id, 3, frame)
+        client.send(s.id, 1, free[0], 0, 0)
+        client.send(s.id, 9, 0, 0, s.w, s.h)
+        client.send(s.id, 6)
+        s.finished, s.drawn = done >= 1, time.monotonic()
+        return True
+
+    def over_():
+        """All show the new picture, or nobody can see that they do not."""
+        now = time.monotonic()
+        return all(s.shown or now - s.drawn > UNSEEN for s in surfaces) and any(s.shown for s in surfaces)
+
+    start, waiting = None, set()
+    for target, event, body in client.events():
+        if target in layers and event == 0:
+            serial, width, height = struct.unpack_from("=III", body)
+            client.send(target, 6, serial)
+            if layers[target].new is None:
+                ready(layers[target], width, height)
+            if start is None and all(s.new for s in surfaces):      # all at once
+                start = time.monotonic()
+                if start > told["until"]:
+                    return False
+                client.until = start + lasts + MARGIN
+                for s in surfaces:
+                    draw(s, 0)
+        elif target in layers and event == 1:       # that monitor went
+            return False
+        elif target in releases and event == 0:
+            releases[target][2] = True
+        elif target in frames and event == 0:
+            s = frames.pop(target)
+            if s.finished:
+                s.shown = True
+                if over_():
+                    return client
+            else:
+                waiting.add(s)
+        for s in list(waiting):
+            if draw(s, eased((time.monotonic() - start) / lasts)):
+                waiting.discard(s)
+    return False
+
+
+# ---- on X11: a window on each monitor, under all the others
+
+def _not_a_desktop(windows):
+    """Their type is DESKTOP, for the compositor to give them no shadow; but nitrogen, that looks only at the first type
+    of a window, would take one for a file manager's desktop and record the wallpaper as that one's. So another comes
+    first."""
+    import ctypes
+    import gi
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import GdkX11      # noqa: gives get_xid()
+    x = ctypes.CDLL("libX11.so.6")
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    x.XInternAtom.restype = ctypes.c_ulong
+    x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x.XChangeProperty.argtypes = [ctypes.c_void_p] + [ctypes.c_ulong] * 3 + [ctypes.c_int] * 2 + [ctypes.c_void_p, ctypes.c_int]
+    x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x.XOpenDisplay(None)
+    if not display:
+        return
+    atom = lambda name: x.XInternAtom(display, name, False)
+    types = (ctypes.c_ulong * 2)(atom(b"_LUMEN_TRANSITION"), atom(b"_NET_WM_WINDOW_TYPE_DESKTOP"))
+    for w in windows:
+        x.XChangeProperty(display, w.get_window().get_xid(), atom(b"_NET_WM_WINDOW_TYPE"), 4, 32, 0, types, 2)      # 4: ATOM
+    x.XCloseDisplay(display)
+
+
+def x11(told):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+    display = Gdk.Display.get_default()
+    if display is None or not Gdk.Screen.get_default().is_composited():
+        return              # nothing could be seen through the windows
+    import cairo
+    lasts, card = seconds(told["effect"]), water(told)
+    pictures = read(told["screens"], False, card is not None)
+    whole, windows, begun = bounds(told["screens"]), [], [None]
+    pending = set()
+
+    def tick(area, clock, *a):
+        if begun[0] is None:
+            begun[0] = clock.get_frame_time()
+        area.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def drawn(area, cr, screen, new, wet):
+        done = 0 if begun[0] is None else eased((area.get_frame_clock().get_frame_time() - begun[0]) / 1e6 / lasts)
+        if wet and done < 1:
+            card.draw(wet[0], wet[1], done, (screen["x"], screen["y"]), whole)
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source_surface(cairo.ImageSurface.create_for_data(wet[1], cairo.FORMAT_ARGB32, screen["w"], screen["h"],
+                                                                     screen["w"] * 4), 0, 0)
+            cr.paint()
+        else:
+            paint(cr, told["effect"], done, new, screen, whole)
+        if done >= 1 and screen["name"] in pending:
+            pending.discard(screen["name"])
+            if not pending:         # a moment for the compositor to show it
+                GLib.timeout_add(50, lambda: print("covered", flush=True))
+        return True
+
+    for screen in told["screens"]:
+        new = covering(pictures[screen["picture"]], screen["fit"], screen["w"], screen["h"], told["bare"])
+        w = Gtk.Window(type=Gtk.WindowType.POPUP, app_paintable=True, accept_focus=False)
+        w.set_wmclass("lumen-transition", "Lumen-transition")
+        w.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+        w.set_visual(Gdk.Screen.get_default().get_rgba_visual())
+        w.set_default_size(screen["w"], screen["h"])
+        w.move(screen["x"], screen["y"])
+        w.realize()
+        kept = w.get_window().create_similar_surface(cairo.CONTENT_COLOR, screen["w"], screen["h"])
+        cr = cairo.Context(kept)            # sent to the server once, not with every frame
+        cr.set_source_surface(new, 0, 0)
+        cr.paint()
+        wet = card and (card.screen(new, previous(screen, pictures, screen["w"], screen["h"], told["bare"])),
+                        bytearray(screen["w"] * screen["h"] * 4))
+        w.connect("draw", drawn, screen, kept, wet)
+        w.input_shape_combine_region(cairo.Region())
+        w.get_window().lower()
+        pending.add(screen["name"])
+        windows.append(w)
+    if time.monotonic() > told["until"]:
+        return
+    display.sync()
+    _not_a_desktop(windows)
+    for w in windows:
+        w.show()
+        w.get_window().lower()
+        w.add_tick_callback(tick)
+    GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP,
+                      lambda *a: Gtk.main_quit())
+    Gtk.main()
+
+
+def main():
+    told = json.loads(sys.stdin.buffer.raw.readline())
+    if told["kind"] == "x11":
+        return x11(told)
+    client = wayland(told)
+    if client:
+        print("covered", flush=True)
+        sys.stdin.buffer.raw.read()     # until the wallpaper has changed below; the surfaces go with this process
+
+
+if __name__ == "__main__":
+    main()

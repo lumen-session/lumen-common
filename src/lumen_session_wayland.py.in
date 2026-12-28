@@ -1,0 +1,272 @@
+"""A Wayland session: the monitors through wlr-output-management (wlr-randr), the wallpaper with swaybg. See
+lumen_session. lumen-wm keeps by itself the layout it is given; the wallpaper is remembered here, in a file apart from
+nitrogen's. The keyboard, the pointer and the desktops cannot be changed from outside of lumen-wm yet."""
+import errno, getopt, json, os, re, signal, subprocess, tempfile, time
+
+import lumen_transition, lumen_wl
+from lumen_system import Output, _read, _write, run
+
+CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+TOOLS = {"monitors": "wlr-randr", "wallpaper": "swaybg", "pointer": None}
+CAN = set()     # not the main monitor either: rc.xml has it as a number, and is X11's too, where monitors count otherwise
+SPAN = DATA + "/lumen-wm/span-wayland"
+RECORD = CONF + "/lumen/wallpaper-wayland.json"
+MODES = {5: "fill", 4: "stretch", 3: "fit", 2: "center", 1: "tile"}
+BARE = "303030"         # where there is no picture: the grey Lumen's X11 session starts with
+# Wayland turns the picture counterclockwise, as X11's "left"
+TURNS = {"normal": "normal", "90": "left", "180": "inverted", "270": "right"}
+
+
+# ---- monitors
+
+class Monitor(Output):
+    """Also what Wayland has more: a scale, a mirrored picture, and modes a monitor does not list."""
+
+    def __init__(self, name):
+        Output.__init__(self, name)
+        self.id = name
+        self.scale, self.mirrored, self.custom = 1.0, False, False
+
+    def size(self):
+        if not self.mode:       # one that says no sizes while it is off, as those of tests do
+            return 1280, 720
+        return tuple(max(1, round(n / self.scale)) for n in Output.size(self))
+
+
+def _what_it_says(found):
+    return "/".join(found.get(k) or "" for k in ("make", "model", "serial"))
+
+
+def parse_randr(text):
+    """`wlr-randr --json`."""
+    try:
+        found = json.loads(text)
+    except ValueError:
+        return []
+    said, outputs = [_what_it_says(f) for f in found], []
+    for f in found:
+        out = Monitor(f["name"])
+        outputs.append(out)
+        # by what it says of itself, as a connector's name may change; by the connector if it says nothing or has a twin
+        what = _what_it_says(f)
+        if what.strip("/") and said.count(what) == 1:
+            out.id = what
+        out.on = bool(f.get("enabled"))
+        place = f.get("position") or {}
+        out.x, out.y = place.get("x", 0), place.get("y", 0)
+        turn = f.get("transform") or "normal"
+        out.mirrored = turn.startswith("flipped")
+        out.rotation = TURNS.get(turn.replace("flipped-", "").replace("flipped", "normal"), "normal")
+        out.scale = f.get("scale") or 1.0
+        for mode in f.get("modes") or []:
+            name, rate = "%dx%d" % (mode["width"], mode["height"]), "%.3f" % mode["refresh"]
+            rates = out.modes.setdefault(name, [])
+            if rate not in rates:
+                rates.append(rate)
+            if mode.get("current") or (mode.get("preferred") and not out.mode):
+                out.mode, out.rate = name, rate
+        # a screen that is no monitor, as in a window or in tests: any size will do, and it says no rate
+        out.custom = bool(out.rate) and not float(out.rate)
+        if not out.mode and out.modes:
+            out.mode = next(iter(out.modes))
+            out.rate = out.modes[out.mode][0]
+    return outputs
+
+
+def randr_command(outputs):
+    cmd = ["wlr-randr"]
+    for o in outputs:
+        cmd += ["--output", o.name]
+        if not o.on:
+            cmd.append("--off")
+            continue
+        turn = next(t for t, name in TURNS.items() if name == o.rotation)
+        if o.mirrored:
+            turn = "flipped" if turn == "normal" else "flipped-" + turn
+        rate = "@%sHz" % o.rate if o.rate and float(o.rate) else ""
+        cmd.append("--on")
+        if o.mode:
+            cmd += ["--custom-mode" if o.custom else "--mode", o.mode + rate]
+        cmd += ["--transform", turn, "--pos", "%d,%d" % (o.x, o.y)]
+    return cmd
+
+
+def outputs():
+    return parse_randr(run(["wlr-randr", "--json"]) or "")
+
+
+def apply(wanted):
+    # one that was unplugged meanwhile, or went when it was turned off, would have all refused: nothing could go back
+    there = {o.name for o in outputs()}
+    left = [o for o in wanted if o.name in there]
+    return any(o.on for o in left) and run(randr_command(left)) is not None     # never all of them off
+
+
+def keep(outputs):
+    """lumen-wm did, when it took them."""
+
+
+# ---- the wallpaper
+
+def _record():
+    """A monitor's id -> {"name", "picture", "fit"}."""
+    try:
+        found = json.loads(_read(RECORD) or "{}")
+        return {str(i): e for i, e in found.items() if isinstance(e, dict) and isinstance(e.get("picture"), str)
+                and isinstance(e.get("name"), str)}
+    except (ValueError, AttributeError):
+        return {}
+
+
+def _fit(entry):
+    return entry.get("fit") if entry.get("fit") in MODES else 5
+
+
+def _known(outputs):
+    """What is recorded and, for a monitor that is not, what another program had swaybg show there."""
+    shown = {}
+    for pid in _backgrounds():
+        try:
+            words, name = _read("/proc/%d/cmdline" % pid).split("\0")[1:-1], "*"
+            for option, value in getopt.gnu_getopt(words, "o:i:m:c:", ["output=", "image=", "mode=", "color="])[0]:
+                if option in ("-o", "--output"):
+                    name = value
+                elif option in ("-i", "--image") and os.path.isabs(value):
+                    shown.setdefault(name, {})["picture"] = value
+                elif option in ("-m", "--mode"):
+                    shown.setdefault(name, {})["fit"] = next((n for n, m in MODES.items() if m == value), 5)
+        except getopt.GetoptError:
+            continue
+    found = {}
+    for o in outputs:
+        entry = {**shown.get("*", {}), **shown.get(o.name, {})}
+        if "picture" in entry:
+            found[o.id] = {"name": o.name, "picture": entry["picture"], "fit": _fit(entry)}
+    return {**found, **_record()}
+
+
+def pictures(outputs):
+    saved = _known(outputs)
+    return {o.name: (saved[o.id]["picture"], _fit(saved[o.id])) for o in outputs if o.id in saved}
+
+
+def recorded():
+    found = [e["picture"] for e in _record().values()]
+    # of one across the screens the parts are recorded, not which picture it is
+    whole = _read(SPAN + "/source").strip()
+    return found + [whole] if whole and any(p.startswith(SPAN + os.sep) for p in found) else found
+
+
+def _backgrounds():
+    """The processes that show this session's wallpaper, whoever started them."""
+    here, found = lumen_wl.socket_path(), []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.stat("/proc/" + pid).st_uid != os.getuid() or _read("/proc/%s/comm" % pid) != "swaybg\n":
+                continue
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                env = dict(v.split("=", 1) for v in os.fsdecode(f.read()).split("\0") if "=" in v)
+        except OSError:
+            continue
+        if lumen_wl.socket_path(env) == here:
+            found.append(int(pid))
+    return found
+
+
+def _drawn(process, patience=8):
+    """Waits until swaybg has read its pictures and shown them: it does not say so, but then it sleeps. False if it
+    ended instead."""
+    until, still, before = time.monotonic() + patience, 0, None
+    while time.monotonic() < until and still < 6:
+        time.sleep(0.05)
+        if process.poll() is not None:
+            return False
+        stat = _read("/proc/%d/stat" % process.pid).rpartition(") ")[2].split()
+        now = stat[11:13]       # the time it has worked
+        still = still + 1 if stat[:1] == ["S"] and now == before else 0
+        before = now
+    return True
+
+
+def _paint(record, outputs, new=()):
+    """Shows what record says. The new one is started before the old ends, so that there is no gap between them. If
+    one of the new pictures cannot be read the old stays."""
+    for path in new:
+        if not os.path.isfile(path):
+            return "%s: %s" % (path, os.strerror(errno.ENOENT))
+    cmd = ["swaybg", "-o", "*", "-c", BARE]
+    now = {o.id: o.name for o in outputs}
+    names = {}
+    for ident, entry in record.items():
+        # one that is not connected keeps its place, for when it is, unless its connector is another's now
+        name = now.get(ident) or (entry["name"] if entry["name"] not in now.values() else None)
+        if name and os.path.isfile(entry["picture"]):
+            names[name] = entry
+    for name, entry in names.items():
+        cmd += ["-o", name, "-c", BARE, "-m", MODES[_fit(entry)], "-i", entry["picture"]]
+    old = _backgrounds()
+    with tempfile.TemporaryFile() as said:
+        try:
+            process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=said,
+                                       start_new_session=True)
+        except OSError as e:
+            return str(e)
+        if not _drawn(process):
+            return "swaybg: %s" % process.returncode
+        said.seek(0)
+        # it goes on without a picture it cannot read, in grey
+        failed = re.findall(r"Failed to load image: (.*)", os.fsdecode(said.read()))
+    if set(failed) & set(new):
+        process.terminate()
+        process.wait()
+        return failed[0]
+    for pid in old:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    return None
+
+
+@lumen_transition.one_at_a_time
+def show(outputs, pictures):
+    record = _known(outputs)
+    before = {o.name: (record[o.id]["picture"], _fit(record[o.id])) for o in outputs if o.id in record}
+    for o in outputs:
+        if o.name in pictures:
+            path, fit = pictures[o.name]
+            record[o.id] = {"name": o.name, "picture": path, "fit": fit}
+    with lumen_transition.over("wayland", outputs, pictures, before, BARE):
+        error = _paint(record, outputs, [path for path, fit in pictures.values()])
+    if error is None:
+        _write(RECORD, json.dumps(record, ensure_ascii=False, indent=1) + "\n")
+    return error
+
+
+def restore():
+    there = outputs()
+    return _paint(_known(there), there)
+
+
+def under_pointer(outputs):
+    return lumen_wl.pointer_output()
+
+
+# ---- the keyboard and the desktops: only to be seen
+
+def keyboard_layout():
+    """As lumen-wm takes it: from the environment, or else the system's."""
+    system = re.search(r'^XKBLAYOUT="?([^"\n]*)', _read("/etc/default/keyboard"), re.M)
+    return os.environ.get("XKB_DEFAULT_LAYOUT") or (system.group(1) if system else "")
+
+
+def desktops():
+    return None, None, {}
+
+
+def _not_yet(*args):
+    raise NotImplementedError("not in a Wayland session yet")
+
+
+set_keyboard_layout = set_desktops = go_to_desktop = reread_desktop_names = _not_yet
