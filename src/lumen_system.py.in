@@ -1,6 +1,7 @@
 """What Lumen Settings changes outside rc.xml: screens, sound, Bluetooth, the
-compositor, themes and startup programs. No window here."""
-import filecmp, os, re, shlex, shutil, subprocess
+compositor, themes and startup programs. No window here. What X11 and Wayland do
+each in its way is in lumen_session."""
+import filecmp, os, re, shutil, subprocess
 
 from lumen_textio import sync_dir
 
@@ -60,41 +61,6 @@ class Output:
         return (h, w) if self.rotation in ("left", "right") else (w, h)
 
 
-def parse_xrandr(text):
-    outputs, out = [], None
-    for line in text.splitlines():
-        head = re.match(r"(\S+) (dis)?connected( primary)?(?: \d+x\d+\+(\d+)\+(\d+))?( \w+)?", line)
-        if head:
-            out = None
-            if head.group(2):
-                continue
-            out = Output(head.group(1))
-            outputs.append(out)
-            out.primary = bool(head.group(3))
-            if head.group(4) is not None:
-                out.on = True
-                out.x, out.y = int(head.group(4)), int(head.group(5))
-                word = (head.group(6) or "").strip()
-                out.rotation = word if word in ROTATIONS else "normal"
-            continue
-        mode = re.match(r"\s+(\d+x\d+\w*)\s+(.*)", line)
-        if out is None or not mode:
-            continue
-        name = mode.group(1)
-        rates = re.findall(r"(\d+\.\d+)([*+ ]*)", mode.group(2))
-        out.modes[name] = [r for r, _ in rates]
-        for rate, marks in rates:
-            if "*" in marks:
-                out.mode, out.rate = name, rate
-            elif "+" in marks and not out.on and not out.mode:
-                out.mode, out.rate = name, rate
-    for out in outputs:
-        if not out.mode and out.modes:
-            out.mode = next(iter(out.modes))
-            out.rate = out.modes[out.mode][0]
-    return outputs
-
-
 def _overlaps(x, y, w, h, other):
     ow, oh = other.size()
     return x < other.x + ow and other.x < x + w and y < other.y + oh and other.y < y + h
@@ -151,6 +117,11 @@ def settle(outputs):
     _to_origin(outputs)
 
 
+def arrangement(outputs):
+    """What of the screens can be changed, to tell whether it was."""
+    return [(o.name, o.on) + ((o.primary, o.mode, o.rate, o.rotation, o.x, o.y) if o.on else ()) for o in outputs]
+
+
 def numbers(outputs):
     """The number each screen is shown with: left to right, the off ones last."""
     row = sorted(outputs, key=lambda o: (not o.on, o.x, o.y))
@@ -178,34 +149,7 @@ def span_boxes(outputs):
             max((y + h for x, y, w, h in boxes.values()), default=0)), boxes
 
 
-def parse_heads(text):
-    """`xdpyinfo -ext XINERAMA`: where each numbered screen stands."""
-    found = re.findall(r"head #(\d+): \d+x\d+ @ (-?\d+),(-?\d+)", text)
-    return [(int(x), int(y)) for n, x, y in sorted(found, key=lambda h: int(h[0]))]
-
-
-def head_numbers(outputs, heads):
-    """name -> the number nitrogen knows each monitor by. It is Xinerama's, which
-    need not be the order `xrandr --listmonitors` gives: match them by place."""
-    return {o.name: heads.index((o.x, o.y)) for o in outputs if o.on and (o.x, o.y) in heads}
-
-
-def parse_monitors(text):
-    """`xrandr --listmonitors`: name -> the number wallpaper tools give it."""
-    return {name: int(n) for n, name in re.findall(r"^\s*(\d+): \S+ \S+\s+(\S+)$", text, re.M)}
-
-
 # ---- pictures
-
-def parse_wallpapers(text):
-    """nitrogen's record: monitor number -> (picture, mode)."""
-    found = {}
-    for number, body in re.findall(r"\[xin_(\d+)\]\n((?:(?!\[).*\n?)*)", text):
-        values = dict(re.findall(r"^(\w+)=(.*)$", body, re.M))
-        if values.get("file"):
-            found[int(number)] = (values["file"], int(values.get("mode", "5") or 5))
-    return found
-
 
 PICTURES = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 
@@ -235,37 +179,6 @@ def keep_picture(folder, path):
         if filecmp.cmp(path, target, shallow=False):
             return target
         number += 1
-
-
-def xrandr_command(outputs):
-    cmd = ["xrandr"]
-    for o in outputs:
-        cmd += ["--output", o.name]
-        if not o.on:
-            cmd.append("--off")
-            continue
-        cmd += ["--mode", o.mode, "--rate", o.rate, "--rotate", o.rotation, "--pos", "%dx%d" % (o.x, o.y)]
-        if o.primary:
-            cmd.append("--primary")
-        cmd += ["--transform", "none"]     # a scaling left from before would skew the new mode
-    if not any(o.on and o.primary for o in outputs):
-        cmd.append("--noprimary")
-    return cmd
-
-
-def keep_layout(cmd, script, autostart):
-    """Writes the layout as a script that the session runs after whatever else
-    sets the screens up; with a monitor missing it does nothing."""
-    on = [cmd[i + 1] for i, word in enumerate(cmd)
-          if word == "--output" and cmd[i + 2:i + 3] != ["--off"]]
-    guards = "".join('echo "$s" | grep -q "^%s connected" || exit 0\n' % name for name in on)
-    _write(script, "#!/bin/sh\n# Written by Lumen Settings (Displays).\ns=$(xrandr)\n%s%s\n"
-           % (guards, " ".join(shlex.quote(c) for c in cmd)))
-    # at the end and a moment later: the settings daemon applies its own layout on start
-    line = "(sleep 3; sh %s) &" % shlex.quote(script)
-    lines = _read(autostart).splitlines()
-    if line not in lines:
-        _write(autostart, "\n".join(lines + [line]) + "\n")
 
 
 # ---- the taskbar's pins file

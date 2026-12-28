@@ -5,18 +5,6 @@ import common
 
 ls = common.load("lumen_system")
 
-XRANDR = """Screen 0: minimum 8 x 8, current 5240 x 1706, maximum 32767 x 32767
-DP-0 connected 900x1600+0+102 left (normal left inverted right x axis y axis) 443mm x 249mm
-   1600x900      60.00*+
-   1280x720      60.00    59.94
-DP-1 disconnected (normal left inverted right x axis y axis)
-DP-2 connected primary 3440x1440+900+0 (normal left inverted right x axis y axis) 797mm x 333mm
-   3440x1440     74.98*+  59.97
-   2560x1440     59.95
-HDMI-0 connected (normal left inverted right x axis y axis)
-   1920x1080     60.00 +
-"""
-
 WPCTL = """PipeWire 'pipewire-0' [1.4.2]
  └─ Clients:
         33. WirePlumber [1.4.2]
@@ -72,25 +60,11 @@ class Case(unittest.TestCase):
         with open(path) as f:
             return f.read()
 
-    def test_xrandr(self):
-        outs = ls.parse_xrandr(XRANDR)
-        self.assertEqual([o.name for o in outs], ["DP-0", "DP-2", "HDMI-0"])
-        dp0, dp2, hdmi = outs
-        self.assertEqual((dp0.on, dp0.x, dp0.y, dp0.rotation, dp0.mode, dp0.rate, dp0.primary),
-                         (True, 0, 102, "left", "1600x900", "60.00", False))
-        self.assertEqual((dp2.primary, dp2.mode, dp2.rate, dp2.rotation), (True, "3440x1440", "74.98", "normal"))
-        self.assertEqual(dp2.modes["3440x1440"], ["74.98", "59.97"])
-        self.assertEqual((hdmi.on, hdmi.mode), (False, "1920x1080"))
-        self.assertEqual(dp0.size(), (900, 1600))
-        cmd = ls.xrandr_command(outs)
-        self.assertEqual(cmd[:2], ["xrandr", "--output"])
-        text = " ".join(cmd)
-        self.assertIn("--output DP-0 --mode 1600x900 --rate 60.00 --rotate left --pos 0x102", text)
-        self.assertIn("--output DP-2 --mode 3440x1440 --rate 74.98 --rotate normal --pos 900x0 --primary", text)
-        self.assertIn("--output HDMI-0 --off", text)
-
     def three(self):
-        return ls.parse_xrandr(XRANDR)[:2]          # DP-0 900x1600 at 0,102; DP-2 3440x1440 at 900,0
+        outs = [ls.Output("DP-0"), ls.Output("DP-2")]
+        for o, (x, y, mode, turn) in zip(outs, ((0, 102, "1600x900", "left"), (900, 0, "3440x1440", "normal"))):
+            o.on, o.x, o.y, o.mode, o.rotation = True, x, y, mode, turn
+        return outs
 
     def test_a_dropped_screen_sticks_to_a_side(self):
         outs = self.three()
@@ -113,6 +87,14 @@ class Case(unittest.TestCase):
         a, b = outs
         self.assertEqual(a.x + a.size()[0], b.x)
 
+    def test_what_was_changed_of_the_screens(self):
+        outs, same = self.three(), self.three()
+        self.assertEqual(ls.arrangement(outs), ls.arrangement(same))
+        outs[1].rate = "60.00"
+        self.assertNotEqual(ls.arrangement(outs), ls.arrangement(same))
+        outs[1].on = same[1].on = False             # what one that is off had does not count
+        self.assertEqual(ls.arrangement(outs), ls.arrangement(same))
+
     def test_screens_are_numbered_left_to_right(self):
         outs = self.three()
         outs[0].x, outs[1].x = 3440, 0              # DP-0, listed first, now on the right
@@ -131,27 +113,6 @@ class Case(unittest.TestCase):
         self.assertEqual(boxes, {"DP-2": (0, 0) + b})
         self.assertEqual(size, b)
 
-    def test_wallpaper_tools_number_screens_as_xinerama_does(self):
-        """Seen on three monitors: `xrandr --listmonitors` had the two side ones the other way round."""
-        outs = self.three()
-        outs[0].x, outs[0].y, outs[1].x, outs[1].y = 0, 158, 900, 0
-        text = ("XINERAMA version 1.1 opcode: 140\n  head #0: 3440x1440 @ 900,0\n"
-                "  head #1: 900x1600 @ 0,158\n  head #2: 900x1600 @ 4340,179\n")
-        heads = ls.parse_heads(text)
-        self.assertEqual(heads, [(900, 0), (0, 158), (4340, 179)])
-        self.assertEqual(ls.head_numbers(outs, heads), {"DP-2": 0, "DP-0": 1})
-        outs[0].on = False
-        self.assertEqual(ls.head_numbers(outs, heads), {"DP-2": 0})
-
-    def test_monitor_numbers(self):
-        text = ("Monitors: 2\n 0: +*DP-2 3440/797x1440/333+900+0  DP-2\n"
-                " 1: +DP-0 900/249x1600/443+0+102  DP-0\n")
-        self.assertEqual(ls.parse_monitors(text), {"DP-2": 0, "DP-0": 1})
-
-    def test_saved_wallpapers(self):
-        text = "[xin_0]\nfile=/a b.jpg\nmode=5\nbgcolor=#000000\n\n[xin_1]\nfile=/c.png\nmode=2\n"
-        self.assertEqual(ls.parse_wallpapers(text), {0: ("/a b.jpg", 5), 1: ("/c.png", 2)})
-
     def test_the_collection_of_wallpapers(self):
         mine = self.dir + "/walls"
         one = self.file("a/sea.jpg", "one")
@@ -165,26 +126,6 @@ class Case(unittest.TestCase):
         self.file("walls/notes.txt", "x")
         self.assertEqual(ls.collection(mine), [first, second])
         self.assertEqual(self.read(one), "one")
-
-    def test_the_screen_layout_is_kept_for_the_next_session(self):
-        start = self.file("autostart", "lumen-monitors\nnitrogen --restore &\nxfsettingsd &\n")
-        script = self.dir + "/monitors.sh"
-        cmd = ["xrandr", "--output", "DP-2", "--primary", "--output", "DP-9", "--off"]
-        ls.keep_layout(cmd, script, start)
-        ls.keep_layout(cmd, script, start)
-        lines = self.read(start).splitlines()
-        self.assertEqual(lines[:3], ["lumen-monitors", "nitrogen --restore &", "xfsettingsd &"])
-        self.assertEqual(lines[3:], ["(sleep 3; sh %s) &" % script])
-        text = self.read(script)
-        self.assertIn("xrandr --output DP-2 --primary", text)
-        self.assertIn('grep -q "^DP-2 connected" || exit 0', text)
-        self.assertNotIn('"^DP-9 connected"', text)
-
-    def test_no_main_screen_and_no_leftover_transform(self):
-        outs = ls.parse_xrandr(XRANDR)[:1]
-        text = " ".join(ls.xrandr_command(outs))
-        self.assertIn("--transform none", text)
-        self.assertIn("--noprimary", text)
 
     def test_the_pins_file(self):
         path = self.file("pins", "# name|icon|command|class\nA|i|a --x|A\nbroken\n")

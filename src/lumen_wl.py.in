@@ -1,0 +1,143 @@
+"""The one thing asked of a Wayland compositor that no program answers: which monitor the pointer is on. A client may
+know where the pointer is only over its own surfaces, so an empty one is put over each monitor for a moment, and the
+one the pointer enters tells. It speaks the protocol itself: no library for it comes with Python."""
+import array, os, socket, struct, time
+
+OVERLAY, EVERY_SIDE = 3, 15
+
+
+def socket_path(env=os.environ):
+    """Where the compositor listens, or None outside of Wayland."""
+    name = env.get("WAYLAND_DISPLAY") or ""
+    if os.path.isabs(name):
+        return name
+    return os.path.join(env["XDG_RUNTIME_DIR"], name) if name and env.get("XDG_RUNTIME_DIR") else None
+
+
+def _string(text):
+    raw = text.encode() + b"\0"
+    return struct.pack("=I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+
+def _take_string(data, at):
+    size = struct.unpack_from("=I", data, at)[0]
+    return data[at + 4:at + 3 + size].decode(errors="replace"), at + 4 + size + (-size % 4)
+
+
+class _Client:
+    def __init__(self, path, patience):
+        self.until = time.monotonic() + patience
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        self.sock.settimeout(patience)
+        self.sock.connect(path)
+        self.last, self.heard = 1, b""
+
+    def new(self):
+        self.last += 1
+        return self.last
+
+    def send(self, target, request, *args, fd=None):
+        """Numbers go as they are, text as a string."""
+        body = b"".join(_string(a) if isinstance(a, str) else struct.pack("=I", a & 0xffffffff) for a in args)
+        message = struct.pack("=II", target, (8 + len(body)) << 16 | request) + body
+        rights = [] if fd is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+        self.sock.sendmsg([message], rights)
+
+    def events(self):
+        """(object, event, its arguments' bytes), until the patience is over."""
+        while True:
+            while len(self.heard) >= 8:
+                target, word = struct.unpack_from("=II", self.heard)
+                size = word >> 16
+                if size < 8 or len(self.heard) < size:
+                    break
+                body, self.heard = self.heard[8:size], self.heard[size:]
+                if target == 1 and word & 0xffff == 0:
+                    raise OSError("the compositor refused: " + _take_string(body, 8)[0])
+                yield target, word & 0xffff, body
+            left = self.until - time.monotonic()
+            if left <= 0:
+                return
+            self.sock.settimeout(left)
+            try:
+                more = self.sock.recv(65536)
+            except socket.timeout:
+                return
+            if not more:
+                raise OSError("the compositor closed the connection")
+            self.heard += more
+
+
+def _find(client):
+    """The name of the output the pointer is over."""
+    registry = client.new()
+    client.send(1, 1, registry)
+    synced = client.new()
+    client.send(1, 0, synced)
+    globals_ = []
+    for target, event, body in client.events():
+        if target == registry and event == 0:
+            name = struct.unpack_from("=I", body)[0]
+            interface, at = _take_string(body, 4)
+            globals_.append((interface, name, struct.unpack_from("=I", body, at)[0]))
+        elif target == synced:
+            break
+
+    def bind(interface, name, version):
+        ident = client.new()
+        client.send(registry, 0, name, interface, version, ident)
+        return ident
+
+    one = {i: bind(i, n, 1) for i, n, v in globals_
+           if i in ("wl_compositor", "wl_shm", "wl_seat", "zwlr_layer_shell_v1")}
+    outputs = {bind(i, n, 4): None for i, n, v in globals_ if i == "wl_output" and v >= 4}
+    if len(one) < 4 or not outputs:
+        return None
+    pointer = client.new()
+    client.send(one["wl_seat"], 0, pointer)
+    surfaces, layers = {}, {}
+    for output in outputs:
+        surface, layer = client.new(), client.new()
+        surfaces[surface], layers[layer] = output, surface
+        client.send(one["wl_compositor"], 0, surface)
+        client.send(one["zwlr_layer_shell_v1"], 0, layer, surface, output, OVERLAY, "lumen-where")
+        client.send(layer, 1, EVERY_SIDE)
+        client.send(layer, 2, -1)               # over the taskbar too, and leaving everything where it is
+        client.send(surface, 6)
+    for target, event, body in client.events():
+        if target in outputs and event == 4:
+            outputs[target] = _take_string(body, 0)[0]
+        elif target in layers and event == 0:
+            serial, width, height = struct.unpack_from("=III", body)
+            client.send(target, 6, serial)
+            size = width * height * 4
+            fd = os.memfd_create("lumen-where", os.MFD_CLOEXEC)      # all zeros: nothing to see
+            try:
+                os.ftruncate(fd, size)
+                pool, buffer = client.new(), client.new()
+                client.send(one["wl_shm"], 0, pool, size, fd=fd)
+            finally:
+                os.close(fd)
+            client.send(pool, 0, buffer, 0, width, height, width * 4, 0)
+            client.send(layers[target], 1, buffer, 0, 0)
+            client.send(layers[target], 2, 0, 0, width, height)
+            client.send(layers[target], 6)
+        elif target == pointer and event == 0:
+            return outputs.get(surfaces.get(struct.unpack_from("=I", body, 4)[0]))
+    return None
+
+
+def pointer_output(patience=1.5):
+    """The name of the monitor the pointer is on, or None if it cannot be known."""
+    path = socket_path()
+    if not path:
+        return None
+    client = None
+    try:
+        client = _Client(path, patience)
+        return _find(client)
+    except (OSError, struct.error):
+        return None
+    finally:
+        if client:
+            client.sock.close()         # and its surfaces go

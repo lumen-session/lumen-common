@@ -1,0 +1,136 @@
+#!/usr/bin/python3 -I
+"""lumen-claude-usage [FILE | --setup]: Claude Code's status line, which keeps how much of the plan is used for the
+taskbar.
+
+Claude Code runs it as its statusLine command (~/.claude/settings.json) with what it knows as JSON on the standard
+input. It prints the usage limits and leaves them in FILE (by default the user's own, which the shelf's <usage> island
+shows): when it was told, in seconds, then a line "label|percent|when it starts again" for each limit. Nothing else of
+the session is kept.
+
+--setup makes it the status line of a user who has Claude Code and none yet; the shelf runs it when the island is on."""
+import json, os, shlex, shutil, sys, tempfile, time
+
+LIMITS = (("five_hour", "5 h"), ("seven_day", "7 d"))
+SAME = 120      # two times of a new start this close, in seconds, are of the same one
+
+
+def told(data):
+    """{label: (percent, new start)} of what Claude Code says; empty without a plan or before its first answer."""
+    limits = data.get("rate_limits") if isinstance(data, dict) else None
+    found = {}
+    for key, label in LIMITS:
+        one = limits.get(key) if isinstance(limits, dict) else None
+        try:
+            found[label] = min(100.0, max(0.0, float(one["used_percentage"]))), int(one["resets_at"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+    return found
+
+
+def kept(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read(4096).splitlines()
+        rows = (line.split("|") for line in lines[1:])
+        return int(lines[0]), {r[0]: (float(r[1]), int(r[2])) for r in rows}
+    except (OSError, ValueError, IndexError):
+        return 0, {}
+
+
+def merged(old, new):
+    """Several sessions tell it, and one that was idle knows less: use only grows until it starts again."""
+    out = dict(old)
+    for label, (percent, start) in new.items():
+        was = old.get(label)
+        if was and start < was[1] - SAME:
+            continue
+        out[label] = (max(percent, was[0]) if was and start <= was[1] + SAME else percent), start
+    return out
+
+
+def keep(path, when, limits):
+    text = "".join([f"{when}\n"] + [f"{label}|{limits[label][0]:g}|{limits[label][1]}\n"
+                                    for __, label in LIMITS if label in limits])
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".claude-usage-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(temp, 0o644)       # Claude Code may run as another user than the desktop
+        os.replace(temp, path)
+    except OSError:
+        os.unlink(temp)
+        raise
+
+
+def default_file():
+    state = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(state):
+        state = os.path.expanduser("~/.local/state")
+    return os.path.join(state, "lumen", "claude-usage")
+
+
+def gone(status_line):
+    """It is this program, from an install that is no longer there."""
+    try:
+        # a shell runs it: ~ and variables mean what they do there
+        program = os.path.expanduser(os.path.expandvars(shlex.split(status_line["command"])[0]))
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return False
+    if os.path.basename(program) != "lumen-claude-usage" or "$" in program:
+        return False
+    if os.path.isabs(program):
+        return not os.path.isfile(program)
+    return program == "lumen-claude-usage" and not shutil.which(program)
+
+
+def setup():
+    folder = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    if not os.path.isdir(folder):
+        return                          # no Claude Code here
+    path = os.path.realpath(os.path.join(folder, "settings.json"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            settings, mode = json.load(f), os.fstat(f.fileno()).st_mode & 0o7777
+    except FileNotFoundError:
+        settings, mode = {}, 0o600
+    except (OSError, ValueError, RecursionError):
+        return                          # not ours to repair
+    if not isinstance(settings, dict) or ("statusLine" in settings and not gone(settings["statusLine"])):
+        return
+    settings["statusLine"] = {"type": "command", "command": shlex.quote(os.path.abspath(__file__))}
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    except (OSError, ValueError):
+        os.unlink(temp)
+
+
+def main():
+    if sys.argv[1:] == ["--setup"]:
+        try:
+            setup()
+        except OSError:
+            pass                        # a folder that can't be written
+        return
+    try:
+        new = told(json.load(sys.stdin))
+    except ValueError:
+        new = {}
+    now = int(time.time())
+    if new:
+        path = sys.argv[1] if len(sys.argv) > 1 else default_file()
+        try:
+            if len(sys.argv) == 1:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+            keep(path, now, merged(kept(path)[1], new))
+        except OSError:
+            pass                    # the line is still worth showing
+    print(" · ".join(f"{label} {new[label][0]:.0f}%" for __, label in LIMITS if label in new))
+
+
+if __name__ == "__main__":
+    main()

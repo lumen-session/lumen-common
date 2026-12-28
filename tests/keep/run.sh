@@ -6,10 +6,10 @@
 set -u
 PREFIX=${1:-/usr/local}
 KEEP=$PREFIX/bin/lumen-keep
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 1
 trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
 export LUMEN_KEEP_DELAY=0 LUMEN_KEEP_TRIES=3 COUNT=$WORK/count PIDFILE=$WORK/pid
-unset DISPLAY
+unset DISPLAY WAYLAND_DISPLAY LUMEN_BACKEND
 n=0 fails=0
 ok() { n=$((n + 1)); if [ "$1" = 0 ]; then echo "ok $n - $2"; else fails=$((fails + 1)); echo "not ok $n - $2"; fi; }
 until_() { local i; for i in $(seq 60); do "$@" && return 0; sleep 0.1; done; return 1; }
@@ -45,6 +45,29 @@ PATH=$WORK/bin:$PATH DISPLAY=:0 keep 'touch "'"$WORK"'/gone"; exit 1'
 [ $? = 0 ] && [ "$(runs)" = 1 ]; ok $? "when the display is gone the session is over: it leaves quietly"
 rm "$WORK/gone"
 PATH=$WORK/bin:$PATH DISPLAY=:0 keep '[ $(wc -l <"$COUNT") -ge 2 ]'; [ "$(runs)" = 2 ]; ok $? "with the display there it goes on"
+
+# On Wayland it is the compositor that counts, whatever the X server does: here one that listens and holds its lock
+mkdir -m700 "$WORK/run"; : >"$WORK/gone"
+export XDG_RUNTIME_DIR=$WORK/run
+python3 -c '
+import fcntl, os, socket, time
+p = os.environ["XDG_RUNTIME_DIR"] + "/wayland-0"
+lock = open(p + ".lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+s = socket.socket(socket.AF_UNIX); s.bind(p); s.listen()
+time.sleep(60)' & comp=$!
+until_ test -S "$WORK/run/wayland-0"
+PATH=$WORK/bin:$PATH DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 keep '[ $(wc -l <"$COUNT") -ge 2 ]'
+[ "$(runs)" = 2 ]; ok $? "on Wayland a program goes on without the X server"
+PATH=$WORK/bin:$PATH DISPLAY=:0 WAYLAND_DISPLAY=$WORK/run/wayland-0 keep '[ $(wc -l <"$COUNT") -ge 2 ]'
+[ "$(runs)" = 2 ]; ok $? "also with the socket's whole path"
+PATH=$WORK/bin:$PATH DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 LUMEN_BACKEND=x11 keep 'exit 1'
+[ $? = 0 ] && [ "$(runs)" = 1 ]; ok $? "Lumen on X11 inside a Wayland one still asks the X server"
+kill $comp; wait $comp 2>/dev/null
+WAYLAND_DISPLAY=wayland-0 keep 'exit 1'
+[ $? = 0 ] && [ "$(runs)" = 1 ]; ok $? "a compositor that was killed leaves its socket, but the session is over"
+rm "$WORK/run/wayland-0"; rm "$WORK/gone"
+PATH=$WORK/bin:$PATH DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 keep 'exit 1'
+[ $? = 0 ] && [ "$(runs)" = 1 ]; ok $? "and so it is without the socket, though there is an X server"
 
 : >"$COUNT"; "$KEEP" sh -c 'echo >>"$COUNT"; echo $$ >"$PIDFILE"; exec sleep 30' & k=$!
 until_ test -s "$PIDFILE"; kill $k; wait $k; st=$?; p=$(cat "$PIDFILE")

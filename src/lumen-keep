@@ -5,7 +5,7 @@
 # It waits 1, 2, 4... seconds before each new try and gives up after 5 that fail in a row; a run of a minute starts
 # the count over. It does not start again a program that ends with 0, with 2 (wrong use), with 69 (another program
 # already does its work), with SIGHUP, SIGINT or SIGTERM (someone ended it), or that is not there; nor any once the
-# X display is gone, for then the session is over. Ending lumen-keep ends the program.
+# session is over: its X display is gone or, on Wayland, its compositor's socket. Ending lumen-keep ends the program.
 [ $# -gt 0 ] || { echo "usage: lumen-keep PROGRAM [ARGUMENT...]" >&2; exit 2; }
 tries=${LUMEN_KEEP_TRIES:-5} first=${LUMEN_KEEP_DELAY:-1} healthy=${LUMEN_KEEP_HEALTHY:-60}
 child=
@@ -17,7 +17,24 @@ stop() {
 }
 trap stop HUP INT TERM
 
+wayland() {
+    case ${LUMEN_BACKEND:-} in x11) return 1 ;; esac
+    [ -n "${WAYLAND_DISPLAY:-}" ]
+}
+
+# On Wayland the X server says nothing of the session: it comes and goes, and starts when it is needed
+compositor_gone() {
+    case $WAYLAND_DISPLAY in
+        /*) socket=$WAYLAND_DISPLAY ;;
+        *) [ -n "${XDG_RUNTIME_DIR:-}" ] || return 1; socket=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ;;
+    esac
+    [ -S "$socket" ] || return 0
+    # one that was killed leaves its socket, but not the lock it had on it
+    [ -e "$socket.lock" ] && command -v flock >/dev/null && flock -n "$socket.lock" true
+}
+
 session_over() {
+    if wayland; then compositor_gone; return; fi
     [ -n "${DISPLAY:-}" ] && command -v xset >/dev/null && ! xset q >/dev/null 2>&1
 }
 

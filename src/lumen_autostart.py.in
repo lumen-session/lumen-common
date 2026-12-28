@@ -1,0 +1,126 @@
+"""What the user starts with the session: ~/.config/lumen/autostart.x11, autostart.wayland and, for both, autostart.
+lumen-autostart runs them. Without an autostart.x11 the one autostart is from before there were three: X11's alone.
+split() tells one such apart into the three and migrate() writes them. No window here."""
+import os, re, shlex, shutil, subprocess
+
+from lumen_system import _read, _write
+
+COMMON, X11, WAYLAND = "autostart", "autostart.x11", "autostart.wayland"
+HEADS = {COMMON: "# What Lumen starts with the session, on X11 and on Wayland.\n",
+         X11: "# What Lumen starts with an X11 session only, before what is in autostart.\n",
+         WAYLAND: "# What Lumen starts with a Wayland session only, before what is in autostart.\n"}
+
+# what does the same in both sessions. Anything else stays X11's: it was written for it
+NEUTRAL = {"lumen-settingsd", "lumen-power", "lumen-notify", "lumen-start", "lumen-thumbd", "tailscale",
+           "nm-applet", "blueman-applet", "lxpolkit", "udiskie", "pasystray", "syncthing", "dropbox", "nextcloud",
+           "kdeconnect-indicator", "gnome-keyring-daemon", "ssh-agent", "gpg-agent"}
+# what an X11 session needs and a Wayland one does not, or has in lumen-wm
+X11_ONLY = {"picom", "lumen-compositor", "compton", "nitrogen", "feh", "hsetroot", "xsetroot", "xrandr", "autorandr",
+            "nvidia-settings", "xss-lock", "xcape", "xinput", "xset", "setxkbmap", "xmodmap", "xbindkeys", "xdotool",
+            "unclutter", "redshift", "numlockx", "light-locker", "xscreensaver", "xautolock", "lumen-smoothmouse",
+            "lumen-monitors"}
+# they run what comes after them
+WRAPPERS = {"lumen-keep", "exec", "nohup", "setsid", "nice", "ionice", "env", "command", "dbus-launch"}
+SHELLS = {"sh", "bash", "dash", "zsh"}
+PASSING = {"sleep", "true", ":", "cd", "test", "["}
+WAYLAND_OWN = "# The wallpaper lumen-wallpaper set\nlumen-wallpaper --restore &\n"
+
+
+def is_split(folder):
+    return os.path.isfile(os.path.join(folder, X11))
+
+
+def programs(command):
+    """The programs a line of shell runs; None if it cannot be told."""
+    try:
+        words = shlex.shlex(command, posix=True, punctuation_chars=True)
+        words.whitespace_split = True
+        words = list(words)
+    except ValueError:
+        return None
+    found, start, skip = [], True, False
+    for i, word in enumerate(words):
+        if skip:                                    # the file of a redirection
+            skip = False
+        elif word and set(word) <= set("();&|"):
+            start = True
+        elif word and set(word) <= set("<>&"):
+            skip = True
+        elif start and not re.match(r"[A-Za-z_]\w*=", word) and not word.startswith("-"):
+            name = os.path.basename(word)
+            if name not in WRAPPERS:
+                start = False
+                if name in SHELLS and words[i + 1:i + 2] == ["-c"] and len(words) > i + 2:
+                    found += programs(words[i + 2]) or [name]
+                elif name not in PASSING:
+                    found.append(name)
+    return found
+
+
+def needs_x11(command):
+    """It runs something that is only for X11."""
+    return any(p in X11_ONLY for p in programs(command) or [])
+
+
+def _complete(text):
+    """The shell would run it as it is: no if without its fi, no line that goes on."""
+    if text.rstrip("\n").endswith("\\"):
+        return False
+    r = subprocess.run(["/bin/sh", "-n"], input=text, capture_output=True, text=True)
+    return r.returncode == 0 and "here-document" not in r.stderr
+
+
+def statements(text):
+    """(the comments before it, the command), each whole, in order."""
+    found, lead, body = [], "", ""
+    for line in text.splitlines(True):
+        if not body and (not line.strip() or line.lstrip().startswith("#")):
+            lead += line
+            continue
+        body += line
+        if _complete(body):
+            found.append((lead, body))
+            lead = body = ""
+    if lead.strip() or body:
+        found.append((lead, body))
+    return found
+
+
+def _place(command):
+    ran = programs(command)
+    if ran == [] and re.match(r"\s*(export\s+)?[A-Za-z_]\w*=", command) or ran == ["export"]:
+        return (X11, COMMON)        # each file is a shell of its own
+    return (COMMON,) if ran and all(p in NEUTRAL for p in ran) else (X11,)
+
+
+def split(text):
+    """file -> what is to be in it, out of one autostart written for X11."""
+    parts = {COMMON: "", X11: "", WAYLAND: ""}
+    for lead, command in statements(text):
+        for name in _place(command) if command else (X11,):
+            parts[name] += lead + command
+        if re.match(r"xrdb\s", command):
+            parts[WAYLAND] += lead + command        # for the X11 programs there
+    parts[WAYLAND] += WAYLAND_OWN
+    return {name: HEADS[name] + "\n" + body.strip("\n") + "\n" for name, body in parts.items()}
+
+
+def migrate(folder, apply=False):
+    """What each file would have, file -> text; written only when asked. {} when there is nothing to do. A list for
+    Wayland that is there already is left, and the autostart there was stays as autostart.before-split."""
+    path = os.path.join(folder, COMMON)
+    if is_split(folder) or not os.path.isfile(path):
+        return {}
+    text = _read(path)
+    plan = split(text)
+    if os.path.isfile(os.path.join(folder, WAYLAND)):
+        del plan[WAYLAND]
+    if apply:
+        kept = path + ".before-split"
+        if not os.path.exists(kept):
+            shutil.copy2(path, kept)
+        # X11's last: until it is there the lists are not taken for split
+        for name in (WAYLAND, COMMON, X11):
+            if name in plan:
+                _write(os.path.join(folder, name), plan[name])
+    return plan

@@ -1,0 +1,208 @@
+"""One picture giving way to another as if a drop had fallen in water: a wave goes out from the centre, and what is
+near it is seen through it, bent and lit as lumen-wm bends and lights what is behind its glass. Drawn by the graphics
+card without a window, into memory. Only for lumen_transition; Water() raises OSError where there is no card for it."""
+import ctypes, os
+
+SPEED = 9.0                 # the water of the wave is quicker than that of a glass at rest
+
+VERTEX = b"""
+attribute vec2 corner;
+void main() { gl_Position = vec4(corner, 0.0, 1.0); }
+"""
+
+# Colours are in the order cairo has them in memory. slope() and net() are those of lumen-wm's glass.
+FRAGMENT = b"""
+precision highp float;
+uniform sampler2D old, fresh;
+uniform vec2 size, origin, centre;
+uniform float front, width, phase, unit, known;
+
+vec2 slope(vec2 p) {
+    float t = phase * 6.2831853 / 60.0, k = 0.017, a = 0.34;
+    vec2 d = vec2(0.8, 0.6), g = vec2(0.0);
+    for (int i = 0; i < 5; ++i) {
+        g += d * a * cos(dot(p + g * 40.0, d) * k + float(i) * 1.7 + floor(76.0 * sqrt(k) + 0.5) * t);
+        d = mat2(-0.6, 0.8, -0.8, -0.6) * d;
+        k *= 1.36;
+        a *= 0.78;
+    }
+    return g;
+}
+float fold(vec2 p, inout vec2 q, float s) {
+    s *= phase * 6.2831853 / 60.0;
+    q = p + vec2(cos(s - q.x) + sin(s + q.y), sin(s - q.y) + cos(s + q.x));
+    vec2 w = vec2(sin(q.x + s), cos(q.y + s));
+    return abs(w.x * w.y) / max(length((1.0 - p * 0.00398) * w.yx), 0.001);
+}
+float net(vec2 p) {
+    p = mod(p, 6.2831853);
+    vec2 q = p;
+    float c = fold(p, q, -13.0);
+    c += fold(p, q, -4.0);
+    c += fold(p, q, -1.0);
+    c += fold(p, q, 1.0);
+    c += fold(p, q, 2.0);
+    c = abs(1.17 - pow(0.2 + c * 0.159, 1.4));
+    c *= c;
+    c *= c;
+    return min(c * c, 1.5);
+}
+vec3 look(sampler2D what, vec2 p, vec2 way) {
+    return vec3(texture2D(what, (p + way * 1.18) / size).r, texture2D(what, (p + way) / size).g,
+                texture2D(what, (p + way * 0.82) / size).b);
+}
+void main() {
+    vec2 p = gl_FragCoord.xy, from = p + origin - centre;
+    float far = length(from);
+    vec2 out_ = from / max(far, 0.001);
+    vec2 g = slope((p + origin) / unit);
+    /* how long ago the wave went by, in pixels; its line is not a perfect circle */
+    float s = front - far + dot(g, vec2(18.0)) * unit * min(1.0, far / (200.0 * unit));
+    if (s < -width * 0.35) { gl_FragColor = vec4(0.0); return; }
+    if (s > width) { gl_FragColor = vec4(texture2D(fresh, p / size).rgb, 1.0); return; }
+    /* it rises quickly before it and dies away behind it */
+    float strong = s < 0.0 ? smoothstep(-width * 0.35, 0.0, s) : 1.0 - smoothstep(0.0, width, s);
+    float turn = s / width * 25.0;
+    vec2 way = (out_ * sin(turn) * 34.0 + g * 26.0) * strong * strong * unit;
+    float is_new = smoothstep(-10.0 * unit, 26.0 * unit, s);
+    vec3 rgb = look(fresh, p, way);
+    if (is_new < 1.0 && known > 0.5) rgb = mix(look(old, p, way), rgb, is_new);
+    float light = net(mat2(0.94, 0.34, -0.34, 0.94) * ((p + origin) / unit + g * 40.0) * 0.012);
+    float shine = pow(max(0.0, cos(turn) * (0.55 + 0.45 * dot(out_, vec2(-0.7071)))), 6.0);
+    float wet = strong * strong;
+    rgb += wet * (light * (rgb * 0.9 + 0.12) - rgb * 0.12) + shine * wet * 0.28;
+    /* the picture there is shows by itself where the water has not come */
+    float all = known > 0.5 ? smoothstep(-width * 0.35, -width * 0.30, s) : is_new;
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * all, all);
+}
+"""
+
+
+class Water:
+    def __init__(self):
+        if os.environ.get("LIBGL_ALWAYS_SOFTWARE", "0").lower() not in ("", "0", "false", "no"):
+            raise OSError("no graphics card is to be used")     # and Mesa would crash on being given one
+        try:
+            self.egl, self.gl = ctypes.CDLL("libEGL.so.1"), ctypes.CDLL("libGLESv2.so.2")
+        except OSError:
+            raise
+        egl = self.egl
+        egl.eglGetProcAddress.restype = ctypes.c_void_p
+        egl.eglGetProcAddress.argtypes = [ctypes.c_char_p]
+        egl.eglCreateContext.restype = ctypes.c_void_p
+        egl.eglCreateContext.argtypes = [ctypes.c_void_p] * 4
+        egl.eglInitialize.argtypes = [ctypes.c_void_p] * 3
+        egl.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        egl.eglMakeCurrent.argtypes = [ctypes.c_void_p] * 4
+        self.gl.glGetString.restype = ctypes.c_char_p
+        self.gl.glReadPixels.argtypes = [ctypes.c_int] * 6 + [ctypes.c_void_p]
+        self.gl.glTexImage2D.argtypes = [ctypes.c_int] * 8 + [ctypes.c_void_p]
+        self.gl.glVertexAttribPointer.argtypes = [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        for name in ("glUniform1f", "glUniform2f"):
+            getattr(self.gl, name).argtypes = [ctypes.c_int] + [ctypes.c_float] * (2 if name[-2] == "2" else 1)
+        if not any(self._begin(d) for d in self._devices()):
+            raise OSError("no graphics card for it")
+        self._program()
+
+    def _devices(self):
+        """The graphics cards, as displays."""
+        def function(name, result, *args):
+            at = self.egl.eglGetProcAddress(name)
+            return ctypes.CFUNCTYPE(result, *args)(at) if at else None
+
+        query = function(b"eglQueryDevicesEXT", ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        display = function(b"eglGetPlatformDisplayEXT", ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p)
+        if query and display:
+            found, count = (ctypes.c_void_p * 16)(), ctypes.c_int()
+            if query(16, found, ctypes.byref(count)):
+                for device in found[:count.value]:
+                    yield display(0x313F, device, None)         # EGL_PLATFORM_DEVICE_EXT
+
+    def _begin(self, display):
+        egl, config, count = self.egl, ctypes.c_void_p(), ctypes.c_int()
+        if not display or not egl.eglInitialize(display, None, None) or not egl.eglBindAPI(0x30A0):     # OpenGL ES
+            return False
+        wanted = (ctypes.c_int * 5)(0x3033, 0, 0x3040, 4, 0x3038)       # any surface, renderable by ES 2
+        if not egl.eglChooseConfig(display, wanted, ctypes.byref(config), 1, ctypes.byref(count)) or not count.value:
+            return False
+        context = egl.eglCreateContext(display, config, None, (ctypes.c_int * 3)(0x3098, 2, 0x3038))
+        if not context or not egl.eglMakeCurrent(display, None, None, context):
+            return False
+        # what is drawn by the processor would be slower than no animation
+        return not any(n in (self.gl.glGetString(0x1F01) or b"").lower() for n in (b"llvmpipe", b"softpipe", b"swrast"))
+
+    def _program(self):
+        gl = self.gl
+        self.program = gl.glCreateProgram()
+        for kind, source in ((0x8B31, VERTEX), (0x8B30, FRAGMENT)):
+            shader, good = gl.glCreateShader(kind), ctypes.c_int()
+            gl.glShaderSource(shader, 1, ctypes.byref(ctypes.c_char_p(source)), None)
+            gl.glCompileShader(shader)
+            gl.glGetShaderiv(shader, 0x8B81, ctypes.byref(good))
+            if not good.value:
+                said = ctypes.create_string_buffer(2000)
+                gl.glGetShaderInfoLog(shader, 2000, None, said)
+                raise OSError(said.value.decode(errors="replace"))
+            gl.glAttachShader(self.program, shader)
+        gl.glBindAttribLocation(self.program, 0, b"corner")
+        gl.glLinkProgram(self.program)
+        gl.glUseProgram(self.program)
+        self.at = {n: gl.glGetUniformLocation(self.program, n.encode()) for n in
+                   ("old", "fresh", "size", "origin", "centre", "front", "width", "phase", "unit", "known")}
+        self.corners = (ctypes.c_float * 8)(-1, -1, 1, -1, -1, 1, 1, 1)
+        gl.glEnableVertexAttribArray(0)
+        gl.glVertexAttribPointer(0, 2, 0x1406, 0, 0, self.corners)
+        gl.glUniform1i(self.at["old"], 0)
+        gl.glUniform1i(self.at["fresh"], 1)
+
+    def _texture(self, surface):
+        gl, name = self.gl, ctypes.c_uint()
+        gl.glGenTextures(1, ctypes.byref(name))
+        gl.glBindTexture(0x0DE1, name)
+        for what, how in ((0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)):
+            gl.glTexParameteri(0x0DE1, what, how)       # linear, and its edge goes on
+        data = surface.get_data()
+        gl.glTexImage2D(0x0DE1, 0, 0x1908, surface.get_width(), surface.get_height(), 0, 0x1908, 0x1401,
+                        ctypes.addressof(ctypes.c_char.from_buffer(data)))
+        return name
+
+    def screen(self, new, old):
+        """What draw() needs for one screen: cairo pictures of its size, old may be None."""
+        gl, frame, target = self.gl, ctypes.c_uint(), ctypes.c_uint()
+        w, h = new.get_width(), new.get_height()
+        gl.glActiveTexture(0x84C0)
+        kept = self._texture(new), self._texture(old) if old else None
+        gl.glGenRenderbuffers(1, ctypes.byref(target))
+        gl.glBindRenderbuffer(0x8D41, target)
+        gl.glRenderbufferStorage(0x8D41, 0x8058, w, h)          # RGBA8
+        gl.glGenFramebuffers(1, ctypes.byref(frame))
+        gl.glBindFramebuffer(0x8D40, frame)
+        gl.glFramebufferRenderbuffer(0x8D40, 0x8CE0, 0x8D41, target)
+        if gl.glCheckFramebufferStatus(0x8D40) != 0x8CD5 or gl.glGetError():
+            raise OSError("too large for the graphics card")
+        return frame, w, h, *kept
+
+    def draw(self, screen, memory, done, place, whole, scale=1):
+        """The picture at that moment, 0 to 1, into memory: as cairo's ARGB32. place: x and y of the screen; whole: x, y,
+        width and height of all of them together."""
+        gl, (frame, w, h, new, old) = self.gl, screen
+        x, y, wide, high = whole
+        reach = (wide * wide + high * high) ** 0.5 / 2 * scale
+        unit = scale * max(0.6, min(2.0, high / 1200))
+        width = 520 * unit
+        gl.glBindFramebuffer(0x8D40, frame)
+        gl.glViewport(0, 0, w, h)
+        for unit_, texture in ((0x84C0, old or new), (0x84C1, new)):
+            gl.glActiveTexture(unit_)
+            gl.glBindTexture(0x0DE1, texture)
+        gl.glUniform2f(self.at["size"], w, h)
+        gl.glUniform2f(self.at["origin"], (place[0] - x) * scale, (place[1] - y) * scale)
+        gl.glUniform2f(self.at["centre"], wide / 2 * scale, high / 2 * scale)
+        gl.glUniform1f(self.at["front"], -width * 0.36 - 40 * unit + done * (reach + width * 1.36 + 80 * unit))
+        gl.glUniform1f(self.at["width"], width)
+        gl.glUniform1f(self.at["phase"], 7 + done * SPEED)
+        gl.glUniform1f(self.at["unit"], unit)
+        gl.glUniform1f(self.at["known"], 1 if old else 0)
+        gl.glDrawArrays(5, 0, 4)
+        gl.glPixelStorei(0x0D05, 4)
+        gl.glReadPixels(0, 0, w, h, 0x1908, 0x1401, ctypes.addressof(ctypes.c_char.from_buffer(memory)))

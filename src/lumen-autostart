@@ -1,0 +1,37 @@
+#!/bin/sh
+# lumen-autostart [--list]: runs what the user starts with the session, from ~/.config/lumen, or only names the files.
+#
+#   autostart.x11       only in X11 sessions
+#   autostart.wayland   only in Wayland sessions
+#   autostart           in both, after the session's own
+#
+# Without an autostart.x11 the one autostart is from before there were three, and written for X11: it runs there as
+# ever, and not on Wayland. lumen-setup --split-autostart makes the three out of it.
+case ${1:-} in
+    '') list= ;;
+    --list) list=yes ;;
+    *) echo "usage: lumen-autostart [--list]" >&2; exit 2 ;;
+esac
+conf=${XDG_CONFIG_HOME:-$HOME/.config}
+case ${LUMEN_BACKEND:-} in
+    x11|wayland) session=$LUMEN_BACKEND ;;
+    *) if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = wayland ]; then session=wayland
+       else session=x11; fi ;;
+esac
+
+if [ -f "$conf/lumen/autostart.x11" ]; then
+    set -- "$conf/lumen/autostart.$session" "$conf/lumen/autostart"
+elif [ $session = wayland ]; then
+    set -- "$conf/lumen/autostart.wayland"
+    [ -f "$1" ] || echo "lumen-autostart: there is no $1, nothing is started" >&2
+else
+    for f in "$conf/lumen/autostart" "$conf/lumen/autostart.sh" "$conf/openbox/autostart" "$conf/openbox/autostart.sh"; do
+        set -- "$f"
+        [ ! -f "$f" ] || break
+    done
+fi
+
+for f; do
+    [ -f "$f" ] || continue
+    if [ -n "$list" ]; then echo "$f"; else sh "$f"; fi
+done
