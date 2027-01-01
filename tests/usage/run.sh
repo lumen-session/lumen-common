@@ -74,5 +74,6 @@ home link; mkdir "$H/.claude" "$H/dot"; echo '{}' >"$H/dot/s.json"; ln -s "$H/do
 is "$([ -L "$H/.claude/settings.json" ] && echo link) $(at statusLine.command)" "link $CMD" "a link stays a link"
 home dir; mkdir "$H/cc"; env HOME="$H" CLAUDE_CONFIG_DIR="$H/cc" /usr/bin/python3 -I "$CMD" --setup
 grep -q lumen-claude-usage "$H/cc/settings.json" 2>/dev/null; is $? 0 "CLAUDE_CONFIG_DIR is honoured"
+python3 -I "$(dirname "$0")/fetch.py" >/dev/null 2>&1; is $? 0 "--fetch (fetch.py)"
 echo "1..$n"
 exit $fails
