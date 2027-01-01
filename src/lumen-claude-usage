@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""lumen-claude-usage [FILE | --setup]: Claude Code's status line, which keeps how much of the plan is used for the
+"""lumen-claude-usage [FILE | --setup | --fetch [FILE]]: Claude Code's status line, which keeps how much of the plan is used for the
 taskbar.
 
 Claude Code runs it as its statusLine command (~/.claude/settings.json) with what it knows as JSON on the standard
@@ -7,11 +7,18 @@ input. It prints the usage limits and leaves them in FILE (by default the user's
 shows): when it was told, in seconds, then a line "label|percent|when it starts again" for each limit. Nothing else of
 the session is kept.
 
+--fetch asks Anthropic instead, with the login Claude Code keeps in ~/.claude, and prints nothing. It is for who uses
+Claude where no status line runs (the desktop app, the web): a <command> of the shelf's, never run on its own. The
+address is not a documented one. The login is only read, never renewed, and sent nowhere else.
+
 --setup makes it the status line of a user who has Claude Code and none yet; the shelf runs it when the island is on."""
-import json, os, shlex, shutil, sys, tempfile, time
+import json, os, shlex, shutil, sys, tempfile, time, urllib.request
+from datetime import datetime
 
 LIMITS = (("five_hour", "5 h"), ("seven_day", "7 d"))
 SAME = 120      # two times of a new start this close, in seconds, are of the same one
+EVERY = 300     # seconds between two questions of --fetch, also after one that failed
+ASK = "https://api.anthropic.com/api/oauth/usage"
 
 
 def told(data):
@@ -69,6 +76,65 @@ def default_file():
     return os.path.join(state, "lumen", "claude-usage")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The login is for the address above only."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+def login():
+    """The token of Claude Code's login while it lasts, or None."""
+    folder = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    try:
+        with open(os.path.join(folder, ".credentials.json"), encoding="utf-8") as f:
+            oauth = json.load(f)["claudeAiOauth"]
+        if float(oauth["expiresAt"]) / 1000 > time.time():
+            return str(oauth["accessToken"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def answered(data):
+    """As told(), of Anthropic's answer; a limit that has not begun starts again at 0."""
+    found = {}
+    for key, label in LIMITS:
+        try:
+            one = data[key]
+            start = one["resets_at"]
+            found[label] = (min(100.0, max(0.0, float(one["utilization"]))),
+                            0 if start is None else round(datetime.fromisoformat(start).timestamp()))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+    return found
+
+
+def fetch(path, opener=None):
+    stamp = path + ".asked"
+    try:
+        if 0 <= time.time() - os.stat(stamp).st_mtime < EVERY:
+            return
+    except OSError:
+        pass
+    token = login()
+    if not token:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(stamp, "w"):
+        pass
+    request = urllib.request.Request(ASK, headers={
+        "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "usage-client"})
+    try:
+        opener = opener or (lambda r: urllib.request.build_opener(NoRedirect).open(r, timeout=8))
+        with opener(request) as answer:
+            new = answered(json.loads(answer.read(1 << 20)))
+    except (OSError, ValueError, RecursionError):
+        return
+    if new:
+        keep(path, int(time.time()), {**kept(path)[1], **new})
+
+
 def gone(status_line):
     """It is this program, from an install that is no longer there."""
     try:
@@ -113,6 +179,12 @@ def main():
     if sys.argv[1:] == ["--setup"]:
         try:
             setup()
+        except OSError:
+            pass                        # a folder that can't be written
+        return
+    if sys.argv[1:2] == ["--fetch"]:
+        try:
+            fetch(sys.argv[2] if len(sys.argv) > 2 else default_file())
         except OSError:
             pass                        # a folder that can't be written
         return
